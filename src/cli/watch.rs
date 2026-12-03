@@ -27,9 +27,10 @@ use crate::public_output::{
 };
 use crate::query::{FilterTerm, QueryCapabilities};
 use crate::watch::{
-    Certainty, DiffError, EventKind, PreparedSnapshot, WATCH_EVENT_BATCH_MAX,
-    WATCH_EVENT_EVIDENCE_MAX, WATCH_EVENT_GAPS_MAX, WATCH_FAILURES_MAX, WATCH_RECORD_MAX_BYTES,
-    WatchEvent, baseline_events_prepared, compare_event_prefix, diff_prepared_snapshots,
+    BaselineEvents, Certainty, DiffError, EventKind, PreparedSnapshot, SnapshotDiff,
+    WATCH_EVENT_BATCH_MAX, WATCH_EVENT_EVIDENCE_MAX, WATCH_EVENT_GAPS_MAX, WATCH_FAILURES_MAX,
+    WATCH_RECORD_MAX_BYTES, WatchEvent, baseline_events_prepared, compare_event_prefix,
+    diff_prepared_snapshots,
 };
 
 use super::ExitReason;
@@ -303,7 +304,7 @@ fn run_watch_loop(
     };
     let baseline = baseline_events_prepared(&previous, &previous_index.prepared);
     if let Some(reason) = write_ordered_events(
-        baseline.map(baseline_event_result),
+        WatchEventIter::Baseline(baseline),
         options,
         config,
         runtime,
@@ -452,7 +453,7 @@ fn run_watch_loop(
             &current_index.prepared,
         );
         if let Some(reason) = write_ordered_events(
-            diff,
+            WatchEventIter::Diff(diff),
             options,
             config,
             runtime,
@@ -582,22 +583,38 @@ struct EventWriter<'a, Output, Diagnostics> {
     sequence: u64,
 }
 
+/// Unified iterator over baseline and diff streams so `write_ordered_events`
+/// compiles once instead of monomorphizing twice.
+#[derive(Clone)]
+enum WatchEventIter<'a> {
+    Baseline(BaselineEvents<'a>),
+    Diff(SnapshotDiff<'a>),
+}
+
+impl<'a> Iterator for WatchEventIter<'a> {
+    type Item = Result<WatchEvent<'a>, DiffError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Baseline(iter) => iter.next().map(baseline_event_result),
+            Self::Diff(iter) => iter.next(),
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "bounded rescanning and emission share one ordered group cursor"
 )]
-fn write_ordered_events<'a, I>(
-    mut events: I,
+fn write_ordered_events(
+    mut events: WatchEventIter<'_>,
     options: &WatchOptions,
     config: &Config,
     runtime: &mut impl WatchRuntime,
     deadline: Option<Duration>,
     writer: &mut EventWriter<'_, impl Write, impl Write>,
     batch: EventBatch<'_>,
-) -> Option<ExitReason>
-where
-    I: Iterator<Item = Result<WatchEvent<'a>, DiffError>> + Clone,
-{
+) -> Option<ExitReason> {
     let EventWriter {
         output,
         diagnostics,

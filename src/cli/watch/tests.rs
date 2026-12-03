@@ -1817,9 +1817,7 @@ fn filter_result_order_crosses_batch_boundaries_without_retaining_the_group() {
     filter.json = false;
     filter.port = None;
     filter.terms = crate::query::parse_filter_text("pid:100", QueryCapabilities::WATCH).unwrap();
-    let events = baseline_events(&snapshot)
-        .unwrap()
-        .map(super::baseline_event_result);
+    let events = super::WatchEventIter::Baseline(baseline_events(&snapshot).unwrap());
     let mut runtime = FakeRuntime::new(Vec::new());
     let mut output = BufferedTrackingWriter::default();
     let mut diagnostics = Vec::new();
@@ -1908,7 +1906,7 @@ fn filtering_uses_the_uncancelled_owner_beyond_the_public_owner_limit() {
     let mut current_index = super::SnapshotIndex::new(&current).unwrap();
 
     let reason = write_ordered_events(
-        diff_snapshots(&previous, &current).unwrap(),
+        super::WatchEventIter::Diff(diff_snapshots(&previous, &current).unwrap()),
         &filter,
         &Config::default(),
         &mut runtime,
@@ -2508,4 +2506,88 @@ fn matched_only_parses_from_the_command_line() {
             .expect("valid options")
             .matched_only
     );
+}
+
+#[test]
+fn plain_filter_suppresses_complete_ownerless_sockets_instead_of_emitting_indeterminate() {
+    let mut observed = snapshot();
+    observed.sockets = vec![crate::observation::SocketObservation {
+        local_endpoint: observed.sockets[0].local_endpoint.clone(),
+        state: crate::observation::SocketState::TimeWait,
+        timer: None,
+        owners: Vec::new(),
+        owner_completeness: OwnerCompleteness::Complete,
+        socket_token: None,
+        local_uid: None,
+    }];
+    observed.owner_completeness = OwnerCompleteness::Complete;
+    observed.completeness = SnapshotCompleteness::Complete;
+    observed.evidence_gaps.clear();
+
+    let event = proven_event(EventSides::Bind(first_side(&observed)));
+    let result = evaluate_event_ok(
+        event,
+        &filtered_options("nginx"),
+        &Config::default(),
+        None,
+        Some(&mut FilterCache::default()),
+    );
+    assert_eq!(
+        result, None,
+        "a complete ownerless socket cannot match plain filter 'nginx'"
+    );
+}
+
+#[test]
+fn global_ownership_gap_keeps_ownerless_socket_indeterminate_for_unprotected_filters() {
+    let mut observed = snapshot();
+    observed.sockets = vec![crate::observation::SocketObservation {
+        local_endpoint: observed.sockets[0].local_endpoint.clone(),
+        state: crate::observation::SocketState::Listen,
+        timer: None,
+        owners: Vec::new(),
+        owner_completeness: OwnerCompleteness::Complete,
+        socket_token: None,
+        local_uid: None,
+    }];
+    observed.owner_completeness =
+        OwnerCompleteness::partial([EvidenceGapCode::OwnerPermissionDenied]).unwrap();
+    observed.completeness = SnapshotCompleteness::Partial;
+    observed.evidence_gaps = vec![crate::observation::EvidenceGap::new(
+        EvidenceImpact::Ownership,
+        EvidenceGapCode::OwnerPermissionDenied,
+        None,
+        None,
+        "permission denied while reading other users' file descriptors",
+    )];
+
+    for filter_text in ["unprotected", "protected:false"] {
+        let mut opts = filtered_options(filter_text);
+        let event = proven_event(EventSides::Bind(first_side(&observed)));
+        assert_eq!(
+            evaluate_event_ok(
+                event,
+                &opts,
+                &Config::default(),
+                None,
+                Some(&mut FilterCache::default()),
+            ),
+            Some(FilterResult::Indeterminate),
+            "hidden owner under global ownership gap must be indeterminate for `{filter_text}`"
+        );
+
+        opts.matched_only = true;
+        let event = proven_event(EventSides::Bind(first_side(&observed)));
+        assert_eq!(
+            evaluate_event_ok(
+                event,
+                &opts,
+                &Config::default(),
+                None,
+                Some(&mut FilterCache::default()),
+            ),
+            None,
+            "`--matched-only` must drop hidden-owner socket for `{filter_text}`"
+        );
+    }
 }

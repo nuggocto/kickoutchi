@@ -509,7 +509,9 @@ fn execute_freeze_kill<Ops: TreeProcessOps>(
     if let Err(outcome) = prepare_delivery_handles(&frozen, ops) {
         return refuse_after_thaw(outcome, &frozen, ops);
     }
-    if let Err(outcome) = verify_fresh_delivery_evidence(&mut frozen, ops) {
+    if let Err(outcome) =
+        verify_fresh_delivery_evidence(&mut frozen, root.process_name.as_deref(), ops)
+    {
         return refuse_after_thaw(outcome, &frozen, ops);
     }
     if let Err(outcome) =
@@ -625,74 +627,56 @@ fn freeze_sweep<Ops: TreeProcessOps>(
                     }
                 },
             )?;
-        // Members that exited between this snapshot and our stop attempt. They
-        // must be excluded from re-discovery in the same (now stale) snapshot,
-        // or the drain below would spin on them; whatever they left behind is
-        // picked up by the next pass's fresh snapshot if it still qualifies.
-        let mut vanished: HashSet<u32> = HashSet::new();
-        let mut discovered_in_pass = false;
-        loop {
-            let discovered: Vec<Candidate<'_>> = scope
-                .unfrozen_members(&snapshot, &index, frozen)
-                .into_iter()
-                .filter(|member| !vanished.contains(&member.info.pid))
-                .collect();
-            if discovered.is_empty() {
-                break;
-            }
-            discovered_in_pass = true;
-            for Candidate { info, depth } in discovered {
-                let pid = info.pid;
-                cancellation
-                    .check()
-                    .map_err(|error| cancellation_tree_outcome(&error))?;
-                if frozen.len() >= member_cap {
-                    return Err(TreeKillOutcome::Truncated { limit: member_cap });
-                }
-                if let Some(reason) = unsafe_pid_reason(pid) {
-                    return Err(TreeKillOutcome::UnsafePid { pid, reason });
-                }
-                if info.start_time_marker.is_none() {
-                    return Err(TreeKillOutcome::PartialMetadata { pid });
-                }
-                match stop_before_deadline(pid, stop_deadline, ops) {
-                    TreeStopResult::Stopped { transitioned } => {
-                        let cleanup = StopCleanup {
-                            rollback_start_time_marker: ops
-                                .rollback_identity_after_stop(pid, info.start_time_marker),
-                            resume_on_cleanup: transitioned,
-                        };
-                        frozen.push(FrozenNode::after_stop(info, depth, cleanup));
-                    }
-                    TreeStopResult::NotFound => {
-                        vanished.insert(pid);
-                    }
-                    TreeStopResult::Failed {
-                        cleanup_required: false,
-                        rollback_start_time_marker: _,
-                        error,
-                    } => {
-                        return Err(tree_stop_error_outcome(pid, error));
-                    }
-                    TreeStopResult::Failed {
-                        cleanup_required: true,
-                        rollback_start_time_marker,
-                        error,
-                    } => {
-                        let cleanup = StopCleanup {
-                            rollback_start_time_marker: rollback_start_time_marker.or_else(|| {
-                                ops.rollback_identity_after_stop(pid, info.start_time_marker)
-                            }),
-                            resume_on_cleanup: true,
-                        };
-                        frozen.push(FrozenNode::after_stop(info, depth, cleanup));
-                        return Err(tree_stop_error_outcome(pid, error));
-                    }
-                }
-            }
-        }
-        if !discovered_in_pass {
+        let discovered: Vec<Candidate<'_>> = scope.unfrozen_members(&snapshot, &index, frozen);
+        if discovered.is_empty() {
             return Ok(snapshot);
+        }
+        for Candidate { info, depth } in discovered {
+            let pid = info.pid;
+            cancellation
+                .check()
+                .map_err(|error| cancellation_tree_outcome(&error))?;
+            if frozen.len() >= member_cap {
+                return Err(TreeKillOutcome::Truncated { limit: member_cap });
+            }
+            if let Some(reason) = unsafe_pid_reason(pid) {
+                return Err(TreeKillOutcome::UnsafePid { pid, reason });
+            }
+            if info.start_time_marker.is_none() || info.process_name.is_none() {
+                return Err(TreeKillOutcome::PartialMetadata { pid });
+            }
+            match stop_before_deadline(pid, stop_deadline, ops) {
+                TreeStopResult::Stopped { transitioned } => {
+                    let cleanup = StopCleanup {
+                        rollback_start_time_marker: ops
+                            .rollback_identity_after_stop(pid, info.start_time_marker),
+                        resume_on_cleanup: transitioned,
+                    };
+                    frozen.push(FrozenNode::after_stop(info, depth, cleanup));
+                }
+                TreeStopResult::NotFound => {}
+                TreeStopResult::Failed {
+                    cleanup_required: false,
+                    rollback_start_time_marker: _,
+                    error,
+                } => {
+                    return Err(tree_stop_error_outcome(pid, error));
+                }
+                TreeStopResult::Failed {
+                    cleanup_required: true,
+                    rollback_start_time_marker,
+                    error,
+                } => {
+                    let cleanup = StopCleanup {
+                        rollback_start_time_marker: rollback_start_time_marker.or_else(|| {
+                            ops.rollback_identity_after_stop(pid, info.start_time_marker)
+                        }),
+                        resume_on_cleanup: true,
+                    };
+                    frozen.push(FrozenNode::after_stop(info, depth, cleanup));
+                    return Err(tree_stop_error_outcome(pid, error));
+                }
+            }
         }
     }
 
@@ -728,10 +712,8 @@ fn unfrozen_children<'a>(
     index: &ProcessTreeIndex<'a>,
     frozen: &[FrozenNode],
 ) -> Vec<Candidate<'a>> {
-    let frozen_depths: HashMap<u32, usize> =
-        frozen.iter().map(|node| (node.pid, node.depth)).collect();
     let mut discovered = Vec::new();
-    let mut seen = frozen_depths.keys().copied().collect::<HashSet<_>>();
+    let mut seen: HashSet<u32> = frozen.iter().map(|node| node.pid).collect();
     let mut frontier = frozen
         .iter()
         .map(|node| (node.pid, node.depth))
@@ -779,11 +761,20 @@ pub(super) fn verify_frozen_identities(
     scope: SweepScope,
     snapshot: &[TreeProcessInfo],
 ) -> Result<(), TreeKillOutcome> {
-    let index = ProcessTreeIndex::new(snapshot, PROCESS_TREE_INDEX_MAX).map_err(|error| {
-        TreeKillOutcome::SnapshotFailed(format!("process index construction failed: {error:?}"))
-    })?;
+    if snapshot.len() > PROCESS_TREE_INDEX_MAX {
+        return Err(TreeKillOutcome::SnapshotFailed(format!(
+            "process index construction failed: {:?}",
+            TreePlanError::SnapshotLimitExceeded {
+                limit: PROCESS_TREE_INDEX_MAX,
+            }
+        )));
+    }
+    let mut by_pid: HashMap<u32, &TreeProcessInfo> = HashMap::with_capacity(snapshot.len());
+    for info in snapshot {
+        by_pid.entry(info.pid).or_insert(info);
+    }
     for node in frozen.iter_mut() {
-        let Some(info) = index.process(node.pid) else {
+        let Some(&info) = by_pid.get(&node.pid) else {
             return Err(TreeKillOutcome::TargetChanged { pid: node.pid });
         };
         if info.start_time_marker.is_none() || info.process_name.is_none() {
@@ -821,6 +812,7 @@ fn prepare_delivery_handles<Ops: TreeProcessOps>(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_fresh_delivery_evidence<Ops: TreeProcessOps>(
     frozen: &mut [FrozenNode],
+    confirmed_root_name: Option<&str>,
     ops: &mut Ops,
 ) -> Result<(), TreeKillOutcome> {
     let mut scope = ProcessEvidenceScope::new(frozen.len()).map_err(evidence_tree_outcome)?;
@@ -830,7 +822,7 @@ fn verify_fresh_delivery_evidence<Ops: TreeProcessOps>(
             start_marker: node
                 .start_time_marker
                 .ok_or(TreeKillOutcome::PartialMetadata { pid: node.pid })?,
-            name: None,
+            name: (node.depth == 0).then_some(confirmed_root_name).flatten(),
         };
         let fresh = scope
             .observe(&expected, ops.fresh_process_evidence(node.pid))

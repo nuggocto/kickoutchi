@@ -196,13 +196,9 @@ impl Config {
     fn load_first(
         candidates: impl IntoIterator<Item = DefaultConfigFile>,
     ) -> Result<Self, ConfigError> {
-        for DefaultConfigFile {
-            path,
-            required_owner,
-        } in candidates
-        {
-            match read_config_file(&path, required_owner) {
-                Ok(text) => return Self::parse(&text, &path),
+        for candidate in candidates {
+            match read_default_config_file(&candidate) {
+                Ok(text) => return Self::parse(&text, &candidate.path),
                 // Read directly to avoid an existence-check race.
                 Err(ConfigError::Read { source, .. })
                     if source.kind() == std::io::ErrorKind::NotFound => {}
@@ -291,6 +287,15 @@ impl Config {
     }
 }
 
+fn read_default_config_file(candidate: &DefaultConfigFile) -> Result<String, ConfigError> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(invoker) = &candidate.sudo_invoker {
+        let file = open_unix_sudo_config_file(&candidate.path, invoker)?;
+        return read_config_from(file, &candidate.path);
+    }
+    read_config_file(&candidate.path, None)
+}
+
 fn read_config_file(path: &Path, required_owner: Option<u32>) -> Result<String, ConfigError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let file = open_unix_config_file(path, required_owner)?;
@@ -305,6 +310,42 @@ fn read_config_file(path: &Path, required_owner: Option<u32>) -> Result<String, 
     read_config_from(file, path)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sudo_owner_error(path: &Path, owner: u32) -> ConfigError {
+    ConfigError::Invalid {
+        path: path.to_path_buf(),
+        detail: format!(
+            "not a regular file owned by the user who ran sudo (uid {owner}); pass --config FILE to read it anyway"
+        ),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn validate_unix_config_file(
+    file: std::fs::File,
+    path: &Path,
+    required_owner: Option<u32>,
+) -> Result<std::fs::File, ConfigError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let metadata = file.metadata().map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if let Some(owner) = required_owner
+        && (!metadata.is_file() || metadata.uid() != owner)
+    {
+        return Err(sudo_owner_error(path, owner));
+    }
+    if !metadata.is_file() && !metadata.file_type().is_char_device() {
+        return Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            detail: "not a regular file".to_owned(),
+        });
+    }
+    Ok(file)
+}
+
 /// Open a Unix config file without letting its type hang startup.
 ///
 /// A regular file, a symlink to one, or a character device such as
@@ -316,65 +357,135 @@ fn read_config_file(path: &Path, required_owner: Option<u32>) -> Result<String, 
 /// set, so a character device read fails or ends instead of waiting.
 ///
 /// `required_owner` is set when root reads the config of the user who ran
-/// sudo. That user controls the path, so a symlink there could point root at
-/// a file the user cannot read, and a TOML error would then echo part of it.
-/// That file must therefore be a regular file owned by that user.
+/// sudo. That user controls the path, so `O_NOFOLLOW` refuses a leaf symlink
+/// before the kernel opens its target, and `fstat` verifies the open descriptor
+/// is a regular file owned by that user.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_unix_config_file(
     path: &Path,
     required_owner: Option<u32>,
 ) -> Result<std::fs::File, ConfigError> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let read_error = |source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    };
+    let mut flags = libc::O_NONBLOCK | libc::O_NOCTTY;
+    if required_owner.is_some() {
+        flags |= libc::O_NOFOLLOW;
+    }
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .custom_flags(flags)
         .open(path)
-        .map_err(read_error)?;
-    let metadata = file.metadata().map_err(read_error)?;
-    if let Some(owner) = required_owner
-        && (!metadata.is_file() || metadata.uid() != owner)
-    {
-        return Err(ConfigError::Invalid {
-            path: path.to_path_buf(),
-            detail: format!(
-                "not a regular file owned by the user who ran sudo (uid {owner}); pass --config FILE to read it anyway"
-            ),
-        });
-    }
-    if !metadata.is_file() && !metadata.file_type().is_char_device() {
-        return Err(ConfigError::Invalid {
-            path: path.to_path_buf(),
-            detail: "not a regular file".to_owned(),
-        });
-    }
-    Ok(file)
+        .map_err(|source| {
+            if let Some(owner) = required_owner
+                && source.raw_os_error() == Some(libc::ELOOP)
+            {
+                return sudo_owner_error(path, owner);
+            }
+            ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    validate_unix_config_file(file, path, required_owner)
 }
 
-fn read_config_from(mut reader: impl Read, path: &Path) -> Result<String, ConfigError> {
-    let limit = u64::try_from(CONFIG_FILE_MAX_BYTES).expect("config byte limit must fit in u64");
+/// Traverse the invoking user's config path under `sudo` without following
+/// symlinks in any user-controlled component under `invoker.home_dir`.
+///
+/// `invoker.home_dir` itself is opened normally so OS-level symlinks such as
+/// `/home -> /var/home` still work; each child directory and the leaf file are
+/// opened with `openat(..., O_NOFOLLOW)` so a user symlink cannot probe
+/// root-only directories or trigger device `.open()` handlers as root.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_unix_sudo_config_file(
+    path: &Path,
+    invoker: &SudoInvokerConfig,
+) -> Result<std::fs::File, ConfigError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let map_open_error = |source: std::io::Error| {
+        if source.raw_os_error() == Some(libc::ELOOP) {
+            return sudo_owner_error(path, invoker.owner_uid);
+        }
+        ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        }
+    };
+
+    let (leaf, parent_components) = invoker
+        .relative_components
+        .split_last()
+        .expect("sudo config path must include a filename");
+
+    let home_dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(&invoker.home_dir)
+        .map_err(map_open_error)?;
+    let mut current_dir: OwnedFd = home_dir.into();
+
+    for component in parent_components {
+        let name = CString::new(component.as_bytes()).expect("static path component has no NUL");
+        // SAFETY: `current_dir` is an open directory descriptor, `name` is NUL
+        // terminated, and `openat` does not retain `name`.
+        let fd = unsafe {
+            libc::openat(
+                current_dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let source = std::io::Error::last_os_error();
+            // With `O_DIRECTORY | O_NOFOLLOW`, Linux and macOS may report
+            // either `ELOOP` or `ENOTDIR` when a component is a symlink.
+            if matches!(source.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                return Err(sudo_owner_error(path, invoker.owner_uid));
+            }
+            return Err(ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+        // SAFETY: `openat` returned a fresh owned descriptor on success.
+        current_dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+
+    let leaf_name = CString::new(leaf.as_bytes()).expect("static leaf filename has no NUL");
+    // SAFETY: `current_dir` is an open directory descriptor, `leaf_name` is NUL
+    // terminated, and `openat` does not retain `leaf_name`.
+    let leaf_fd = unsafe {
+        libc::openat(
+            current_dir.as_raw_fd(),
+            leaf_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if leaf_fd < 0 {
+        return Err(map_open_error(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor on success.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(leaf_fd) });
+    validate_unix_config_file(file, path, Some(invoker.owner_uid))
+}
+
+fn read_config_from(reader: impl Read, path: &Path) -> Result<String, ConfigError> {
+    let read_limit = u64::try_from(CONFIG_FILE_MAX_BYTES)
+        .expect("config byte limit must fit in u64")
+        .checked_add(1)
+        .expect("config byte limit + 1 must fit in u64");
     let mut bytes = Vec::new();
     reader
-        .by_ref()
-        .take(limit)
+        .take(read_limit)
         .read_to_end(&mut bytes)
         .map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-    let mut sentinel = [0_u8; 1];
-    let has_excess = reader
-        .read(&mut sentinel)
-        .map_err(|source| ConfigError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?
-        != 0;
-    if has_excess {
+    if bytes.len() > CONFIG_FILE_MAX_BYTES {
         return Err(ConfigError::Invalid {
             path: path.to_path_buf(),
             detail: format!("file exceeds the {CONFIG_FILE_MAX_BYTES}-byte limit"),
@@ -443,8 +554,10 @@ fn merge_protected_processes(
 ) -> Result<Vec<String>, String> {
     let default_count = defaults.len();
     let raw_configured_count = configured.len();
+    let mut seen: std::collections::HashSet<String> = defaults.iter().cloned().collect();
     for name in configured {
-        if !defaults.iter().any(|existing| existing == &name) {
+        if !seen.contains(name.as_str()) {
+            seen.insert(name.clone());
             defaults.push(name);
         }
     }
@@ -461,30 +574,107 @@ fn merge_protected_processes(
 /// The default config paths in the order they are tried. Empty when no config
 /// directory is available.
 ///
-/// Under `sudo` the invoking user's file comes first. sudo normally resets
-/// `HOME` to root's, which would otherwise drop that user's protected names and
-/// confirmation settings for the run with the most kill authority.
+/// Under `sudo` the invoking user's file comes first, followed by root's
+/// account-database config directory rather than env-derived paths so preserved
+/// `XDG_CONFIG_HOME` or `HOME` values cannot redirect root past the ownership
+/// check.
 fn default_config_paths() -> Vec<DefaultConfigFile> {
-    let mut dirs: Vec<(PathBuf, Option<u32>)> = Vec::with_capacity(2);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    dirs.extend(sudo_invoker_config_dir().map(|(dir, uid)| (dir, Some(uid))));
-    dirs.extend(platform_config_dir().map(|dir| (dir, None)));
-    // When both name the same directory, the owner-checked entry is kept.
-    dirs.dedup_by(|later, earlier| later.0 == earlier.0);
-    dirs.into_iter()
-        .map(|(dir, required_owner)| DefaultConfigFile {
-            path: dir.join("kickoutchi").join("config.toml"),
-            required_owner,
-        })
-        .collect()
+    {
+        let sudo_uid = sudo_invoker_uid(
+            crate::process::current_user_id(),
+            std::env::var_os("SUDO_UID").as_deref(),
+        );
+        let sudo_home = sudo_uid.and_then(|uid| {
+            crate::account::home_dir(uid)
+                .and_then(absolute)
+                .map(|home| (home, uid))
+        });
+        let root_config_dir = sudo_uid
+            .and_then(|_| crate::account::home_dir(0))
+            .and_then(home_config_dir);
+        default_config_paths_for_unix(
+            sudo_uid.is_some(),
+            sudo_home,
+            root_config_dir,
+            platform_config_dir(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        platform_config_dir()
+            .into_iter()
+            .map(|dir| DefaultConfigFile {
+                path: dir.join("kickoutchi").join("config.toml"),
+            })
+            .collect()
+    }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn default_config_paths_for_unix(
+    under_sudo: bool,
+    sudo_home: Option<(PathBuf, u32)>,
+    root_config_dir: Option<PathBuf>,
+    env_config_dir: Option<PathBuf>,
+) -> Vec<DefaultConfigFile> {
+    let mut candidates = Vec::with_capacity(2);
+    if under_sudo {
+        if let Some((home_dir, owner_uid)) = sudo_home
+            && let Some(dir) = home_config_dir(home_dir.clone())
+        {
+            candidates.push(DefaultConfigFile {
+                path: dir.join("kickoutchi").join("config.toml"),
+                sudo_invoker: Some(SudoInvokerConfig {
+                    home_dir,
+                    relative_components: UNIX_SUDO_CONFIG_COMPONENTS,
+                    owner_uid,
+                }),
+            });
+        }
+        if let Some(dir) = root_config_dir {
+            candidates.push(DefaultConfigFile {
+                path: dir.join("kickoutchi").join("config.toml"),
+                sudo_invoker: None,
+            });
+        }
+    } else if let Some(dir) = env_config_dir {
+        candidates.push(DefaultConfigFile {
+            path: dir.join("kickoutchi").join("config.toml"),
+            sudo_invoker: None,
+        });
+    }
+    // When both name the same file, the owner-checked entry is kept.
+    candidates.dedup_by(|later, earlier| later.path == earlier.path);
+    candidates
+}
+
+#[cfg(target_os = "linux")]
+const UNIX_SUDO_CONFIG_COMPONENTS: &[&str] = &[".config", "kickoutchi", "config.toml"];
+
+#[cfg(target_os = "macos")]
+const UNIX_SUDO_CONFIG_COMPONENTS: &[&str] = &[
+    "Library",
+    "Application Support",
+    "kickoutchi",
+    "config.toml",
+];
 
 /// One default config path to try.
 struct DefaultConfigFile {
     path: PathBuf,
-    /// Set for the path taken from the user who ran sudo: the file must be a
-    /// regular file owned by this UID before root reads it.
-    required_owner: Option<u32>,
+    /// Set for the path taken from the user who ran sudo: every component under
+    /// `home_dir` is traversed without following symlinks and the leaf must be
+    /// a regular file owned by `owner_uid`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    sudo_invoker: Option<SudoInvokerConfig>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct SudoInvokerConfig {
+    home_dir: PathBuf,
+    relative_components: &'static [&'static str],
+    owner_uid: u32,
 }
 
 /// The per-user config directory: `$XDG_CONFIG_HOME` or `~/.config` on Linux,
@@ -524,22 +714,6 @@ fn home_config_dir(home: PathBuf) -> Option<PathBuf> {
     return Some(home.join("Library").join("Application Support"));
 }
 
-/// The config directory and UID of the user who ran `sudo`, when this process
-/// is root because of it. The home directory comes from the account database, since
-/// sudo does not pass the user's `HOME` or `XDG_CONFIG_HOME` along by default.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn sudo_invoker_config_dir() -> Option<(PathBuf, u32)> {
-    let uid = sudo_invoker_uid(
-        crate::process::current_user_id(),
-        std::env::var_os("SUDO_UID").as_deref(),
-    )?;
-    let dir = crate::account::home_dir(uid).and_then(home_config_dir)?;
-    Some((dir, uid))
-}
-
-/// The non-root UID in `SUDO_UID`, honored only when running as root. An
-/// unprivileged process ignores the variable, so setting it cannot redirect
-/// the config path.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn sudo_invoker_uid(effective_uid: u32, sudo_uid: Option<&std::ffi::OsStr>) -> Option<u32> {
     if effective_uid != 0 {
@@ -1012,8 +1186,133 @@ label = "web"
     fn unchecked(path: std::path::PathBuf) -> super::DefaultConfigFile {
         super::DefaultConfigFile {
             path,
-            required_owner: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            sudo_invoker: None,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sudo_default_paths_ignore_env_config_dir_and_use_account_root_fallback() {
+        let paths = super::default_config_paths_for_unix(
+            true,
+            Some((std::path::PathBuf::from("/home/alice"), 1000)),
+            Some(std::path::PathBuf::from("/root/.config")),
+            Some(std::path::PathBuf::from("/tmp/evil-xdg")),
+        );
+
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].sudo_invoker.is_some());
+        assert_eq!(
+            paths[1].path,
+            Path::new("/root/.config/kickoutchi/config.toml")
+        );
+        assert!(paths[1].sudo_invoker.is_none());
+        assert!(
+            !paths
+                .iter()
+                .any(|candidate| candidate.path.starts_with("/tmp/evil-xdg"))
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn sudo_invoker_traversal_rejects_intermediate_and_leaf_symlinks_without_following() {
+        use std::os::unix::fs::MetadataExt;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("test clock must be after the epoch")
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!(
+            "kickoutchi-sudo-symlink-{}-{unique}",
+            std::process::id(),
+        ));
+        let real_dir = home.join("real");
+        fs::create_dir_all(&real_dir).expect("test dirs must be created");
+        let real_file = real_dir.join("config.toml");
+        fs::write(&real_file, "refresh_interval_seconds = 7").expect("fixture must be written");
+        let owner = fs::metadata(&real_file).expect("fixture must exist").uid();
+
+        // Intermediate directory symlink under home must be rejected.
+        let linked_config_dir = home.join(".config");
+        std::os::unix::fs::symlink(&real_dir, &linked_config_dir)
+            .expect("dir symlink must be created");
+        let candidate = super::DefaultConfigFile {
+            path: linked_config_dir.join("config.toml"),
+            sudo_invoker: Some(super::SudoInvokerConfig {
+                home_dir: home.clone(),
+                relative_components: &[".config", "config.toml"],
+                owner_uid: owner,
+            }),
+        };
+        let err = super::read_default_config_file(&candidate)
+            .expect_err("intermediate symlink must be rejected under sudo");
+        let detail = invalid_detail(Err(err));
+        assert!(
+            detail.contains("not a regular file owned"),
+            "detail: {detail}"
+        );
+
+        // Leaf symlink to an own regular file must also be rejected under sudo.
+        fs::remove_file(&linked_config_dir).expect("symlink must be removed");
+        fs::create_dir(&linked_config_dir).expect("real .config dir must be created");
+        std::os::unix::fs::symlink(&real_file, linked_config_dir.join("config.toml"))
+            .expect("leaf symlink must be created");
+        let err = super::read_default_config_file(&candidate)
+            .expect_err("leaf symlink must be rejected under sudo");
+        let detail = invalid_detail(Err(err));
+        assert!(
+            detail.contains("not a regular file owned"),
+            "detail: {detail}"
+        );
+
+        // Regular file in real directories succeeds.
+        fs::remove_file(linked_config_dir.join("config.toml")).expect("leaf symlink removed");
+        fs::write(
+            linked_config_dir.join("config.toml"),
+            "refresh_interval_seconds = 9",
+        )
+        .expect("real config written");
+        let text = super::read_default_config_file(&candidate)
+            .expect("regular file in real directories loads under sudo");
+        assert_eq!(text, "refresh_interval_seconds = 9");
+
+        fs::remove_dir_all(&home).expect("test directory must be removed");
+    }
+
+    #[test]
+    fn config_reader_retries_eintr_at_eof_boundary() {
+        struct InterruptOnceAfterPrefix {
+            sent_prefix: bool,
+            interrupted: bool,
+        }
+
+        impl Read for InterruptOnceAfterPrefix {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                if !self.sent_prefix {
+                    self.sent_prefix = true;
+                    let prefix = b"refresh_interval_seconds = 5\n";
+                    buffer[..prefix.len()].copy_from_slice(prefix);
+                    return Ok(prefix.len());
+                }
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "signal"));
+                }
+                Ok(0)
+            }
+        }
+
+        let text = read_config_from(
+            InterruptOnceAfterPrefix {
+                sent_prefix: false,
+                interrupted: false,
+            },
+            Path::new("eintr.toml"),
+        )
+        .expect("EINTR before EOF must be retried");
+        assert_eq!(text, "refresh_interval_seconds = 5\n");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

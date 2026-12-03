@@ -4,7 +4,7 @@
 //! has one contract to satisfy.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 use std::path::Path;
@@ -1417,14 +1417,33 @@ fn compare_passes(a: &CollectedPass, b: &CollectedPass) -> Instability {
             (None, None) => break,
         }
     }
-    let identity_changed = !identities_equal(a, b);
+    let has_raced_identity = |pass: &CollectedPass| {
+        pass.processes_by_pid
+            .values()
+            .any(|read| matches!(read, ProcessRead::Unverified(UnverifiedOwnerReason::Raced)))
+    };
+    let identity_changed =
+        !identities_equal(a, b) || has_raced_identity(a) || has_raced_identity(b);
     if identity_changed {
+        let pid_unstable = |pid: u32| {
+            let proj_a = a.processes_by_pid.get(pid).map(process_identity_projection);
+            let proj_b = b.processes_by_pid.get(pid).map(process_identity_projection);
+            proj_a != proj_b
+                || matches!(
+                    proj_a,
+                    Some(ProcessIdentityProjection::Unverified(
+                        UnverifiedOwnerReason::Raced
+                    ))
+                )
+                || matches!(
+                    proj_b,
+                    Some(ProcessIdentityProjection::Unverified(
+                        UnverifiedOwnerReason::Raced
+                    ))
+                )
+        };
         for row in &b.rows {
-            if row
-                .owner_pids
-                .iter()
-                .any(|pid| process_marker(a, *pid) != process_marker(b, *pid))
-            {
+            if row.owner_pids.iter().copied().any(pid_unstable) {
                 affected_sockets.insert(row.socket.clone());
             }
         }
@@ -1451,21 +1470,28 @@ fn group_has_owners(pass: &CollectedPass, start: usize, end: usize) -> bool {
         .any(|row| !row.owner_pids.is_empty())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessIdentityProjection {
+    Verified(ProcessStartMarker),
+    Unverified(UnverifiedOwnerReason),
+}
+
+const fn process_identity_projection(read: &ProcessRead) -> ProcessIdentityProjection {
+    match read {
+        ProcessRead::Verified { marker, .. } => ProcessIdentityProjection::Verified(*marker),
+        ProcessRead::Unverified(reason) => ProcessIdentityProjection::Unverified(*reason),
+    }
+}
+
 fn identities_equal(a: &CollectedPass, b: &CollectedPass) -> bool {
     a.processes_by_pid.len() == b.processes_by_pid.len()
         && a.processes_by_pid
             .iter()
             .zip(b.processes_by_pid.iter())
-            .all(|((pid_a, _), (pid_b, _))| {
-                pid_a == pid_b && process_marker(a, *pid_a) == process_marker(b, *pid_b)
+            .all(|((pid_a, read_a), (pid_b, read_b))| {
+                pid_a == pid_b
+                    && process_identity_projection(read_a) == process_identity_projection(read_b)
             })
-}
-
-fn process_marker(pass: &CollectedPass, pid: u32) -> Option<ProcessStartMarker> {
-    match pass.processes_by_pid.get(pid) {
-        Some(ProcessRead::Verified { marker, .. }) => Some(*marker),
-        Some(ProcessRead::Unverified(_)) | None => None,
-    }
 }
 
 fn validate_owner_completeness(completeness: &OwnerCompleteness) -> Result<(), ObservationError> {
@@ -1588,7 +1614,11 @@ fn build_snapshot(
     limits: ObservationLimits,
 ) -> Result<NetworkSnapshot, ObservationError> {
     let raced = instability.is_some();
-    let mut evidence_gaps = Vec::new();
+    // Deduplicate in-pass collector gaps in place, then retain distinct gaps
+    // up to `limits.evidence_gaps` without holding unbounded over-cap records.
+    pass.evidence_gaps.sort();
+    pass.evidence_gaps.dedup();
+    let mut evidence_gaps = BTreeSet::new();
     let mut omitted_evidence_gap_count = pass.omitted_evidence_gap_count;
     for gap in pass.evidence_gaps.drain(..) {
         push_gap(
@@ -1662,14 +1692,7 @@ fn build_snapshot(
     } else {
         pass.global_owner_completeness.clone()
     };
-    evidence_gaps.sort();
-    // The merge above removes the cross-pass copies. This second pass covers
-    // the remaining in-pass source: one process that exceeds the retention
-    // budget on several optional fields raises the same PID-scoped gap once
-    // per field. A repeated gap is not repeated evidence, and the public
-    // ordering contract treats a gap as the tuple of all its fields, so the
-    // serialized list must not contain the same tuple twice.
-    evidence_gaps.dedup();
+    let evidence_gaps: Vec<EvidenceGap> = evidence_gaps.into_iter().collect();
     let completeness = derive_snapshot_completeness(
         raced,
         &owner_completeness,
@@ -1692,7 +1715,7 @@ fn build_snapshot(
 
 fn materialize_processes(
     pass: &mut CollectedPass,
-    evidence_gaps: &mut Vec<EvidenceGap>,
+    evidence_gaps: &mut BTreeSet<EvidenceGap>,
     omitted_evidence_gap_count: &mut u64,
     limits: ObservationLimits,
 ) -> HashMap<ProcessIdentity, ProcessObservation> {
@@ -1764,13 +1787,23 @@ pub(crate) use legacy::{project_legacy_identities, project_legacy_target};
 fn materialize_sockets(
     pass: &CollectedPass,
     instability: Option<&Instability>,
-    evidence_gaps: &mut Vec<EvidenceGap>,
+    evidence_gaps: &mut BTreeSet<EvidenceGap>,
     omitted_evidence_gap_count: &mut u64,
     limits: ObservationLimits,
 ) -> Result<Vec<SocketObservation>, ObservationError> {
     let mut sockets = Vec::with_capacity(pass.rows.len());
+    // `pass.rows` is canonically sorted by `endpoint` first, so identical
+    // endpoints are contiguous. Track only `(pid, gap_code)` for the current
+    // endpoint and discard it as soon as the endpoint changes so over-cap
+    // deduplication never retains unbounded `EvidenceGap` records.
+    let mut current_endpoint: Option<&EndpointIdentity> = None;
+    let mut endpoint_seen_gaps: HashSet<(u32, EvidenceGapCode)> = HashSet::new();
     for row in &pass.rows {
         let native = &row.socket;
+        if current_endpoint != Some(&native.endpoint) {
+            endpoint_seen_gaps.clear();
+            current_endpoint = Some(&native.endpoint);
+        }
         let mut owners = Vec::with_capacity(row.owner_pids.len());
         let mut unverified_local = OwnerCompleteness::Complete;
         for pid in &row.owner_pids {
@@ -1789,18 +1822,20 @@ fn materialize_sockets(
                         OwnerCompleteness::partial([gap_code])?
                     };
                     unverified_local = merge_owner_completeness(&unverified_local, &completeness)?;
-                    push_gap(
-                        evidence_gaps,
-                        omitted_evidence_gap_count,
-                        EvidenceGap::new(
-                            EvidenceImpact::Ownership,
-                            gap_code,
-                            Some(native.endpoint.clone()),
-                            Some(*pid),
-                            "native owner PID could not be verified to a process start identity",
-                        ),
-                        limits.evidence_gaps,
-                    );
+                    if endpoint_seen_gaps.insert((*pid, gap_code)) {
+                        push_gap(
+                            evidence_gaps,
+                            omitted_evidence_gap_count,
+                            EvidenceGap::new(
+                                EvidenceImpact::Ownership,
+                                gap_code,
+                                Some(native.endpoint.clone()),
+                                Some(*pid),
+                                "native owner PID could not be verified to a process start identity",
+                            ),
+                            limits.evidence_gaps,
+                        );
+                    }
                     OwnerObservation::UnverifiedPid {
                         pid: *pid,
                         reason: *reason,
@@ -1850,6 +1885,18 @@ fn apply_metadata_budget(
     let mut identities: Vec<_> = processes.keys().copied().collect();
     identities.sort();
     let mut retained_bytes = 0usize;
+    let mut existing = std::mem::take(evidence_gaps);
+    existing.sort();
+    existing.dedup();
+    let mut deduped_gaps = BTreeSet::new();
+    for gap in existing {
+        push_gap(
+            &mut deduped_gaps,
+            omitted_evidence_gap_count,
+            gap,
+            limits.evidence_gaps,
+        );
+    }
     for identity in identities {
         let process = processes
             .get_mut(&identity)
@@ -1858,21 +1905,23 @@ fn apply_metadata_budget(
             identity,
             process,
             &mut retained_bytes,
-            evidence_gaps,
+            &mut deduped_gaps,
             omitted_evidence_gap_count,
             limits,
         );
     }
+    *evidence_gaps = deduped_gaps.into_iter().collect();
 }
 
 fn apply_process_metadata_budget(
     identity: ProcessIdentity,
     process: &mut ProcessObservation,
     retained_bytes: &mut usize,
-    evidence_gaps: &mut Vec<EvidenceGap>,
+    evidence_gaps: &mut BTreeSet<EvidenceGap>,
     omitted_evidence_gap_count: &mut u64,
     limits: ObservationLimits,
 ) {
+    let mut truncated = false;
     macro_rules! retain_field {
         ($field:expr, $length:expr, $value_limit:expr) => {
             if let Some(value) = $field.as_ref() {
@@ -1886,18 +1935,7 @@ fn apply_process_metadata_budget(
                     *$field = None;
                     process.metadata_omission = Some(MetadataOmission::BudgetExceeded);
                     process.metadata_completeness = MetadataCompleteness::Partial;
-                    push_gap(
-                        evidence_gaps,
-                        omitted_evidence_gap_count,
-                        EvidenceGap::new(
-                            EvidenceImpact::Metadata,
-                            EvidenceGapCode::NoncriticalEvidenceTruncated,
-                            None,
-                            Some(identity.pid),
-                            "optional process metadata exceeded its retention budget",
-                        ),
-                        limits.evidence_gaps,
-                    );
+                    truncated = true;
                 }
             }
         };
@@ -1922,11 +1960,28 @@ fn apply_process_metadata_budget(
         |value: &Arc<str>| value.len(),
         PROCESS_COMMAND_LINE_MAX_BYTES
     );
+    if truncated {
+        push_gap(
+            evidence_gaps,
+            omitted_evidence_gap_count,
+            EvidenceGap::new(
+                EvidenceImpact::Metadata,
+                EvidenceGapCode::NoncriticalEvidenceTruncated,
+                None,
+                Some(identity.pid),
+                "optional process metadata exceeded its retention budget",
+            ),
+            limits.evidence_gaps,
+        );
+    }
 }
 
-fn push_gap(gaps: &mut Vec<EvidenceGap>, omitted: &mut u64, gap: EvidenceGap, limit: usize) {
+fn push_gap(gaps: &mut BTreeSet<EvidenceGap>, omitted: &mut u64, gap: EvidenceGap, limit: usize) {
+    if gaps.contains(&gap) {
+        return;
+    }
     if gaps.len() < limit {
-        gaps.push(gap);
+        gaps.insert(gap);
     } else {
         *omitted = omitted.saturating_add(1);
     }
@@ -1939,7 +1994,12 @@ fn derive_snapshot_completeness(
     gaps: &[EvidenceGap],
     omitted_gap_count: u64,
 ) -> SnapshotCompleteness {
-    if raced {
+    if raced
+        || *owner_completeness == OwnerCompleteness::Raced
+        || sockets
+            .iter()
+            .any(|socket| socket.owner_completeness == OwnerCompleteness::Raced)
+    {
         return SnapshotCompleteness::Raced;
     }
     if !gaps.is_empty()

@@ -1459,3 +1459,263 @@ fn port_selected_group_success_separates_authority_from_visibility_polling() {
         "the confirmed root freezes before the members",
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn preview_detected_protected_root_succeeds_after_protected_confirmation() {
+    // Initial socket row lacks process_name (so root.protected starts false),
+    // while the tree preview and fresh port revalidation classify PID 18_422
+    // as protected ("postgres"). Completing protected confirmation must not be
+    // spuriously refused during root revalidation.
+    let mut initial_row = entry(3000);
+    initial_row.process_name = None;
+    let initial_rows = vec![initial_row];
+
+    let mut fresh_row = entry(3000);
+    fresh_row.process_name = Some(std::sync::Arc::from("postgres"));
+    fresh_row.protected = true;
+    let fresh_rows = vec![fresh_row];
+
+    let root = TreeProcessInfo {
+        start_time_marker: crate::observation::ProcessStartMarker::linux(55).ok(),
+        ..grouped_info(18_422, Some(500), "postgres", 42)
+    };
+    let mut ops = RecordingTreeOps::new(vec![vec![root]]);
+    let mut prompts = Vec::new();
+    let args = KillArgs {
+        selector: KillSelector::Port(3000),
+        force: false,
+        yes: false,
+        tree: true,
+        group: false,
+    };
+
+    let reason = run_tree_kill_with(
+        &args,
+        &Config::default(),
+        &entry_views(&initial_rows),
+        KillMode::Terminate,
+        &mut ops,
+        TreeKillIo {
+            collect_context: &mut no_context,
+            prompt: &mut |target: &KillTarget, _preview: &ProcessTreeTarget, requirement| {
+                assert!(
+                    target.protected,
+                    "root.protected must be promoted from preview before banner and prompt"
+                );
+                prompts.push(requirement);
+                Ok(true)
+            },
+            collect_kill_ports: &mut || Ok(fresh_rows.clone()),
+            post_kill: super::report::PostKillIo {
+                collect_snapshot: &mut || {
+                    Ok(crate::observation::snapshot_from_test_rows(Vec::new()))
+                },
+                observe_exit: &mut |_| ExitObservation::Exited,
+            },
+        },
+    );
+
+    assert_eq!(
+        prompts,
+        vec![
+            super::TreeConfirmation::ProtectedRoot,
+            super::TreeConfirmation::TypedWord("tree"),
+        ]
+    );
+    assert_eq!(reason, ExitReason::Success);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn preview_detected_protected_root_refuses_when_root_changes_to_another_protected_name() {
+    // Initial socket row lacks process_name; preview identifies PID 18_422 as
+    // protected "postgres" with matching start marker. After confirmation, the
+    // PID keeps its marker and port but changes name to another protected
+    // program ("sshd"). Revalidation must require the previewed name and refuse
+    // before sending any stop signal.
+    let mut initial_row = entry(3000);
+    initial_row.process_name = None;
+    let initial_rows = vec![initial_row];
+
+    let mut changed_row = entry(3000);
+    changed_row.process_name = Some(std::sync::Arc::from("sshd"));
+    changed_row.protected = true;
+    let changed_rows = vec![changed_row];
+
+    let preview_root = TreeProcessInfo {
+        start_time_marker: crate::observation::ProcessStartMarker::linux(55).ok(),
+        ..grouped_info(18_422, Some(500), "postgres", 42)
+    };
+    let fresh_root = TreeProcessInfo {
+        start_time_marker: crate::observation::ProcessStartMarker::linux(55).ok(),
+        ..grouped_info(18_422, Some(500), "sshd", 42)
+    };
+    let mut ops = RecordingTreeOps::new(vec![vec![preview_root], vec![fresh_root]]);
+    let args = KillArgs {
+        selector: KillSelector::Port(3000),
+        force: false,
+        yes: false,
+        tree: true,
+        group: false,
+    };
+
+    let reason = run_tree_kill_with(
+        &args,
+        &Config::default(),
+        &entry_views(&initial_rows),
+        KillMode::Terminate,
+        &mut ops,
+        TreeKillIo {
+            collect_context: &mut no_context,
+            prompt: &mut |target: &KillTarget, _preview: &ProcessTreeTarget, _req| {
+                assert_eq!(
+                    target.process_name.as_deref(),
+                    Some("postgres"),
+                    "confirmation must be bound to the verified previewed name"
+                );
+                Ok(true)
+            },
+            collect_kill_ports: &mut || Ok(changed_rows.clone()),
+            post_kill: super::report::PostKillIo {
+                collect_snapshot: &mut || {
+                    Ok(crate::observation::snapshot_from_test_rows(Vec::new()))
+                },
+                observe_exit: &mut |_| ExitObservation::Exited,
+            },
+        },
+    );
+
+    assert_eq!(reason, ExitReason::Failure);
+    assert!(
+        ops.stops.is_empty(),
+        "changed protected root name must be refused before any stop"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn preview_detected_protected_root_refuses_before_prompt_when_start_marker_mismatches() {
+    let mut initial_row = entry(3000);
+    initial_row.process_name = None;
+    let initial_rows = vec![initial_row];
+
+    let mismatched_preview_root = TreeProcessInfo {
+        start_time_marker: crate::observation::ProcessStartMarker::linux(99).ok(),
+        ..grouped_info(18_422, Some(500), "postgres", 42)
+    };
+    let mut ops = RecordingTreeOps::new(vec![vec![mismatched_preview_root]]);
+    let args = KillArgs {
+        selector: KillSelector::Port(3000),
+        force: false,
+        yes: false,
+        tree: true,
+        group: false,
+    };
+
+    let reason = run_tree_kill_with(
+        &args,
+        &Config::default(),
+        &entry_views(&initial_rows),
+        KillMode::Terminate,
+        &mut ops,
+        TreeKillIo {
+            collect_context: &mut no_context,
+            prompt: &mut panic_tree_prompt,
+            collect_kill_ports: &mut || panic!("mismatched marker must not revalidate"),
+            post_kill: super::report::PostKillIo {
+                collect_snapshot: &mut || panic!("mismatched marker must not poll"),
+                observe_exit: &mut |_| ExitObservation::Exited,
+            },
+        },
+    );
+
+    assert_eq!(reason, ExitReason::Failure);
+    assert_eq!(ops.stops, [] as [u32; 0]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn confirmed_scoped_kill_refuses_nameless_member_before_stopping_any_process() {
+    let root_info = TreeProcessInfo {
+        start_time_marker: crate::observation::ProcessStartMarker::linux(55).ok(),
+        ..grouped_info(18_422, Some(500), "node", 42)
+    };
+    let nameless_child = TreeProcessInfo {
+        pid: 18_423,
+        parent_pid: Some(18_422),
+        unverified_parent_pid: None,
+        parent_process_name: None,
+        process_name: None,
+        start_time_marker: crate::observation::ProcessStartMarker::linux(18_423).ok(),
+        owner_uid: None,
+        process_group: Some(42),
+        executable_name: None,
+    };
+    let rows = vec![entry(3000)];
+
+    // Tree scope with interactive confirmation: nameless child in fresh scan
+    // must be refused before any SIGSTOP is sent.
+    let mut tree_ops = RecordingTreeOps::new(vec![
+        vec![root_info.clone()],
+        vec![root_info.clone(), nameless_child.clone()],
+    ]);
+    let tree_reason = run_tree_kill_with(
+        &KillArgs {
+            selector: KillSelector::Pid(18_422),
+            force: false,
+            yes: false,
+            tree: true,
+            group: false,
+        },
+        &Config::default(),
+        &entry_views(&rows),
+        KillMode::Terminate,
+        &mut tree_ops,
+        TreeKillIo {
+            collect_context: &mut no_context,
+            prompt: &mut confirm_tree_prompt,
+            collect_kill_ports: &mut || Ok(rows.clone()),
+            post_kill: super::report::PostKillIo {
+                collect_snapshot: &mut || {
+                    Ok(crate::observation::snapshot_from_test_rows(Vec::new()))
+                },
+                observe_exit: &mut |_| ExitObservation::Exited,
+            },
+        },
+    );
+    assert_eq!(tree_reason, ExitReason::Failure);
+    assert!(
+        tree_ops.stops.is_empty(),
+        "nameless tree member in fresh scan must refuse before stopping the root"
+    );
+
+    // Group scope with interactive confirmation: same pre-stop refusal.
+    let mut group_ops = RecordingTreeOps::new(vec![
+        vec![root_info.clone()],
+        vec![root_info, nameless_child],
+    ]);
+    let group_reason = run_group_kill_with(
+        &kill_pid_group(18_422, false),
+        &Config::default(),
+        &entry_views(&rows),
+        KillMode::Terminate,
+        &mut group_ops,
+        TreeKillIo {
+            collect_context: &mut no_context,
+            prompt: &mut confirm_tree_prompt,
+            collect_kill_ports: &mut || Ok(rows.clone()),
+            post_kill: super::report::PostKillIo {
+                collect_snapshot: &mut || {
+                    Ok(crate::observation::snapshot_from_test_rows(Vec::new()))
+                },
+                observe_exit: &mut |_| ExitObservation::Exited,
+            },
+        },
+    );
+    assert_eq!(group_reason, ExitReason::Failure);
+    assert!(
+        group_ops.stops.is_empty(),
+        "nameless group member in fresh scan must refuse before stopping the root"
+    );
+}

@@ -786,3 +786,40 @@ fn dual_stack_blockers_name_ipv4_owners_unless_ipv6_only() {
         [] as [String; 0]
     );
 }
+
+#[test]
+fn partial_local_ownerless_socket_still_retains_global_permission_denied_gap() {
+    let target = endpoint(Protocol::Tcp, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let mut observed = snapshot(vec![socket(
+        target.clone(),
+        SocketState::Listen,
+        Vec::new(),
+        OwnerCompleteness::partial([EvidenceGapCode::OwnerAttributionIncomplete])
+            .expect("valid partial completeness"),
+    )]);
+    observed.owner_completeness =
+        OwnerCompleteness::partial([EvidenceGapCode::OwnerPermissionDenied])
+            .expect("valid partial completeness");
+    let global_gap = EvidenceGap::aggregate_for_pids(
+        EvidenceImpact::Ownership,
+        EvidenceGapCode::OwnerPermissionDenied,
+        None,
+        std::num::NonZeroU64::new(3).expect("nonzero count"),
+        "permission denied while reading other users' file descriptors",
+    );
+    observed.evidence_gaps = vec![global_gap.clone()];
+
+    let result = analyze(
+        &target,
+        Ipv6Mode::SystemDefault,
+        &observed,
+        &probe_result(ProbeOutcome::AddressInUse),
+        None,
+    );
+
+    assert!(
+        result.evidence_gaps.contains(&global_gap),
+        "global ownership gap must be retained for ownerless active socket: {:?}",
+        result.evidence_gaps
+    );
+}

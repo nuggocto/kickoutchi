@@ -435,7 +435,6 @@ fn yes_skip_withholds_all_termination_when_a_late_child_adds_a_warning() {
         late_system_child,
     ];
     let mut api = FakeApi::new(vec![initial, late]);
-    api.deny_assign.insert(101);
 
     let outcome =
         execute_tree_kill_with(&root(), &[], ScopeAuthorization::SkippedAllClear, &mut api);
@@ -449,6 +448,31 @@ fn yes_skip_withholds_all_termination_when_a_late_child_adds_a_warning() {
         Some(WindowsTreePostCommitIssue::FreshConfirmationRequired)
     );
     assert!(report.not_terminated.contains(&101));
+    assert!(!api.events.contains(&Event::TerminateJob));
+}
+
+#[test]
+fn initial_assignment_withhold_skips_post_commit_sweep_and_reconciliation() {
+    let initial = vec![info(100, None, 100), info(101, Some(100), 101)];
+    let late = vec![
+        info(100, None, 100),
+        info(101, Some(100), 101),
+        info(102, Some(100), 102),
+    ];
+    let mut api = FakeApi::new(vec![initial, late]);
+    api.deny_assign.insert(101);
+
+    let outcome = execute_tree_kill_with(&root(), &[], auth(), &mut api);
+
+    let WindowsTreeKillOutcome::Completed(report) = outcome else {
+        panic!("expected withheld completion report");
+    };
+    assert!(report.termination_state.is_withheld());
+    assert_eq!(
+        api.next_snapshot, 1,
+        "sweep and reconciliation snapshots must not run after termination is withheld"
+    );
+    assert!(!api.events.contains(&Event::Assign(102)));
     assert!(!api.events.contains(&Event::TerminateJob));
 }
 

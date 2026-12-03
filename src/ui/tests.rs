@@ -1100,3 +1100,44 @@ fn crowded_single_confirmation_shows_every_warning_in_full_at_minimum_size() {
     }
     assert_eq!(app.modal(), ModalKind::ConfirmKill);
 }
+
+#[test]
+fn pressing_end_clamps_modal_scroll_so_up_scrolls_immediately() {
+    let config = Config::default();
+    let mut app = App::new_fake(&config);
+    app.apply_action(Action::OpenHelp);
+    app.set_modal_scroll(u16::MAX);
+
+    let _ = render_text(&mut app, 80, 20);
+    let clamped = app.modal_scroll();
+    assert!(
+        clamped < u16::MAX,
+        "rendering must clamp modal_scroll to the rendered maximum (got {clamped})"
+    );
+
+    if clamped > 0 {
+        app.scroll_modal_by(-1);
+        assert_eq!(app.modal_scroll(), clamped - 1);
+    }
+}
+
+#[test]
+fn confirmation_modal_sanitizes_pasted_input_controls_and_bidi() {
+    let config = Config::default();
+    let mut app = App::new_fake(&config);
+    for _ in 0..3 {
+        app.apply_action(Action::MoveDown);
+    }
+    app.apply_action(Action::RequestForceKill);
+    for ch in ['1', '\u{202E}', '\u{009B}', '2'] {
+        app.apply_action(Action::KillInputAppend(ch));
+    }
+
+    let text = render_text(&mut app, 100, 24);
+    assert!(!text.contains('\u{202E}'), "bidi override leaked:\n{text}");
+    assert!(!text.contains('\u{009B}'), "C1 CSI leaked:\n{text}");
+    assert!(
+        text.contains("Input: 1\u{FFFD}\u{FFFD}2"),
+        "control and bidi characters must be replaced with U+FFFD:\n{text}"
+    );
+}

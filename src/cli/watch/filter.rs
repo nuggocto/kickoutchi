@@ -7,8 +7,8 @@ use crate::display::human_endpoint_text;
 use crate::labels::normalize_ip_address;
 use crate::model::bind_scope;
 use crate::observation::{
-    EndpointIdentity, Ipv6Scope, MetadataCompleteness, NetworkSnapshot, OwnerCompleteness,
-    OwnerObservation, ProcessIdentity, ProcessObservation, SocketObservation, SocketState,
+    EndpointIdentity, Ipv6Scope, MetadataCompleteness, NetworkSnapshot, OwnerObservation,
+    ProcessIdentity, ProcessObservation, SocketObservation, SocketState,
 };
 use crate::protection::is_protected_process;
 use crate::public_output::socket_state_name;
@@ -183,8 +183,9 @@ pub(super) fn evaluate_side(
     let label = config.labels.resolve(&socket.local_endpoint);
     if options.terms.iter().any(|term| {
         owner_independent(term)
-            && evaluate_term(snapshot, socket, None, label, term, false, config, cache)
-                == Truth::False
+            && evaluate_term(
+                snapshot, socket, None, label, term, false, config, cache, true,
+            ) == Truth::False
     }) {
         return Truth::False;
     }
@@ -206,6 +207,8 @@ pub(super) fn evaluate_side(
         }) || (snapshot.omitted_evidence_gap_count != 0
             && !snapshot.owner_completeness.is_complete()
             && endpointless_ownership_gap_is_relevant(None, owner_pid_constraint)));
+    let owner_list_complete =
+        socket.owner_completeness.is_complete() && !endpointless_ownership_unknown;
     if socket.owners.is_empty() {
         let result = evaluate_terms_for_owner(
             snapshot,
@@ -216,6 +219,7 @@ pub(super) fn evaluate_side(
             &common_plain_matches,
             config,
             cache,
+            owner_list_complete,
         );
         return if result == Truth::False && endpointless_ownership_unknown {
             Truth::Unknown
@@ -234,6 +238,7 @@ pub(super) fn evaluate_side(
             &common_plain_matches,
             config,
             cache,
+            owner_list_complete,
         ) {
             Truth::True => return Truth::True,
             Truth::Unknown => unknown = true,
@@ -260,6 +265,7 @@ fn evaluate_terms_for_owner(
     common_plain_matches: &[bool],
     config: &Config,
     cache: &mut FilterCache,
+    owner_list_complete: bool,
 ) -> Truth {
     let mut unknown = false;
     for (index, term) in terms.iter().enumerate() {
@@ -275,6 +281,7 @@ fn evaluate_terms_for_owner(
             common_plain_matches[index],
             config,
             cache,
+            owner_list_complete,
         ) {
             Truth::False => return Truth::False,
             Truth::Unknown => unknown = true,
@@ -297,6 +304,7 @@ fn evaluate_term(
     common_plain_match: bool,
     config: &Config,
     cache: &mut FilterCache,
+    owner_list_complete: bool,
 ) -> Truth {
     let endpoint = &socket.local_endpoint;
     match term {
@@ -317,7 +325,7 @@ fn evaluate_term(
             truth(normalize_ip_address(endpoint.address).is_ipv6())
         }
         FilterTerm::State(state) => truth(state_matches(socket.state, *state)),
-        FilterTerm::Pid(pid) => owner_pid_truth(owner, *pid, &socket.owner_completeness),
+        FilterTerm::Pid(pid) => owner_pid_truth(owner, *pid, owner_list_complete),
         FilterTerm::Parent(needle) => metadata_truth(
             snapshot,
             owner,
@@ -331,15 +339,11 @@ fn evaluate_term(
                         .as_deref()
                         .is_some_and(|name| name.contains(needle))
             },
-            &socket.owner_completeness,
+            owner_list_complete,
         ),
-        FilterTerm::Protected(expected) => protection_truth(
-            snapshot,
-            owner,
-            *expected,
-            config,
-            &socket.owner_completeness,
-        ),
+        FilterTerm::Protected(expected) => {
+            protection_truth(snapshot, owner, *expected, config, owner_list_complete)
+        }
         FilterTerm::Plain(needle) => {
             if common_plain_match
                 || owner.is_some_and(|owner| owner_pid(owner).to_string().contains(needle))
@@ -351,9 +355,9 @@ fn evaluate_term(
                     owner,
                     cache,
                     |metadata, normalized| process_plain_match(owner, metadata, normalized, needle),
-                    &socket.owner_completeness,
+                    owner_list_complete,
                 );
-                match protection_plain_truth(snapshot, owner, needle, config) {
+                match protection_plain_truth(snapshot, owner, needle, config, owner_list_complete) {
                     Truth::True => Truth::True,
                     Truth::Unknown if metadata == Truth::False => Truth::Unknown,
                     Truth::False | Truth::Unknown => metadata,
@@ -368,10 +372,10 @@ fn protection_truth(
     owner: Option<&OwnerObservation>,
     expected: bool,
     config: &Config,
-    owner_completeness: &OwnerCompleteness,
+    owner_list_complete: bool,
 ) -> Truth {
     let Some(owner) = owner else {
-        return if owner_completeness.is_complete() {
+        return if owner_list_complete {
             truth(!expected)
         } else {
             Truth::Unknown
@@ -386,9 +390,27 @@ fn protection_plain_truth(
     owner: Option<&OwnerObservation>,
     needle: &str,
     config: &Config,
+    owner_list_complete: bool,
 ) -> Truth {
-    let Some(protected) = owner.and_then(|owner| owner_protection(snapshot, owner, config)) else {
-        return Truth::Unknown;
+    // `"protected"` is a substring of `"unprotected"`, so any needle not
+    // contained in `"unprotected"` can never match either classification label.
+    if !"unprotected".contains(needle) {
+        return Truth::False;
+    }
+    let protected = match owner {
+        Some(owner) => {
+            let Some(protected) = owner_protection(snapshot, owner, config) else {
+                return Truth::Unknown;
+            };
+            protected
+        }
+        None => {
+            if owner_list_complete {
+                false
+            } else {
+                return Truth::Unknown;
+            }
+        }
     };
     let classification = if protected {
         "protected"
@@ -427,10 +449,10 @@ fn metadata_truth(
     owner: Option<&OwnerObservation>,
     cache: &mut FilterCache,
     predicate: impl FnOnce(&ProcessObservation, &NormalizedProcessMetadata) -> bool,
-    owner_completeness: &OwnerCompleteness,
+    owner_list_complete: bool,
 ) -> Truth {
     let Some(owner) = owner else {
-        return if owner_completeness.is_complete() {
+        return if owner_list_complete {
             Truth::False
         } else {
             Truth::Unknown
@@ -451,15 +473,11 @@ fn metadata_truth(
     }
 }
 
-fn owner_pid_truth(
-    owner: Option<&OwnerObservation>,
-    pid: u32,
-    completeness: &OwnerCompleteness,
-) -> Truth {
+fn owner_pid_truth(owner: Option<&OwnerObservation>, pid: u32, owner_list_complete: bool) -> Truth {
     match owner {
         Some(OwnerObservation::Verified(identity)) => truth(identity.pid == pid),
         Some(OwnerObservation::UnverifiedPid { pid: owner_pid, .. }) => truth(*owner_pid == pid),
-        None if completeness.is_complete() => Truth::False,
+        None if owner_list_complete => Truth::False,
         None => Truth::Unknown,
     }
 }

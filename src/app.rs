@@ -537,7 +537,7 @@ impl App {
         self.selected_context_key = None;
         self.selected_process_context = None;
         self.rebuild_visible_rows_preserving(selected_key, fallback_index);
-        if self.modal() == ModalKind::Details {
+        if self.modal() == ModalKind::Details || self.confirmation_modal_open() {
             self.load_selected_process_context();
         }
     }
@@ -642,10 +642,6 @@ impl App {
             .map(|descriptor| snapshot.port_entry_view(descriptor))
     }
 
-    fn all_views(&self) -> impl ExactSizeIterator<Item = PortEntryView<'_>> {
-        (0..self.row_count()).map(|index| self.row_view(index).expect("row index is valid"))
-    }
-
     pub(crate) fn selected_process_metadata(
         &self,
     ) -> Option<&crate::observation::ProcessObservation> {
@@ -723,6 +719,13 @@ impl App {
     pub(crate) fn set_modal_scroll(&mut self, rows: u16) {
         self.redraw_needed |= self.modal_scroll != rows;
         self.modal_scroll = rows;
+    }
+
+    /// Record the scroll offset clamped to the active modal's rendered height.
+    /// Does not mark `redraw_needed` because the rendered frame already drew at
+    /// this offset.
+    pub(crate) fn clamp_modal_scroll(&mut self, clamped: u16) {
+        self.modal_scroll = clamped;
     }
 
     /// Called from drawing, so request the next frame explicitly: the status
@@ -903,6 +906,9 @@ impl App {
             }
         };
 
+        if let Some(worker) = self.refresh_worker.as_mut() {
+            worker.stale = true;
+        }
         self.modal = Modal::ConfirmKill(KillConfirmation::new(target, mode, requirement));
     }
 
@@ -1043,6 +1049,9 @@ impl App {
         let pid = target.pid;
         let platform = target.platform;
 
+        if let Some(worker) = self.refresh_worker.as_mut() {
+            worker.stale = true;
+        }
         self.modal = Modal::ConfirmTreeKill(TreeKillConfirmation::new(target, mode));
         self.spawn_tree_preview_worker(pid, platform);
     }
@@ -1764,8 +1773,8 @@ impl App {
         pid: u32,
         context: Option<&ProcessContext>,
     ) -> Option<KillTarget> {
-        let mut rows = self
-            .all_views()
+        let mut rows = (0..self.row_descriptors.len())
+            .filter_map(|index| self.row_view_without_label(index))
             .filter(|row| row.pid == Some(pid))
             .peekable();
         rows.peek()?;

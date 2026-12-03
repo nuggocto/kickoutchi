@@ -1242,3 +1242,27 @@ fn exit_observation_sees_the_current_process_running() {
 
     assert_eq!(super::observe_exit(identity), ExitObservation::Running);
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn macos_stop_observation_does_not_sigcont_a_running_replacement_pid() {
+    let before = UnixProcessState {
+        marker: crate::observation::ProcessStartMarker::macos(100, 1).expect("valid marker"),
+        status: UnixProcessStatus::Running,
+    };
+    let observed = UnixProcessState {
+        marker: crate::observation::ProcessStartMarker::macos(200, 1).expect("valid marker"),
+        status: UnixProcessStatus::Running,
+    };
+
+    let failure = super::macos::macos_stop_observation_result(before, observed, false)
+        .expect("identity mismatch must resolve immediately")
+        .expect_err("identity mismatch must fail");
+
+    assert_eq!(failure.outcome, TerminationOutcome::TargetChanged);
+    assert!(
+        !failure.cleanup_required,
+        "a running replacement process must not receive an unsolicited SIGCONT"
+    );
+    assert_eq!(failure.rollback_start_time_marker, None);
+}

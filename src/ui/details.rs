@@ -6,13 +6,13 @@ use std::sync::Arc;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::app::App;
 use crate::display::{human_address_text, human_endpoint_text, sanitize};
 use crate::model::{ChildProcessSnapshot, PermissionStatus, PortEntryView, ProcessContext};
 
-use super::{field, rendered_rows, theme::Theme, wrapped_rows};
+use super::{ScrollableModal, field, render_scrollable_modal, theme::Theme, wrapped_rows_line};
 
 const MISSING: &str = "-";
 const CHILDREN_DISPLAY_MAX: usize = 8;
@@ -97,7 +97,7 @@ pub(super) fn render_panel(
             "Warning: protected process; stronger confirmation required.",
             theme.protected(),
         );
-        let warning_rows = wrapped_rows(&warning.to_string(), usize::from(inner.width));
+        let warning_rows = wrapped_rows_line(&warning, usize::from(inner.width));
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -139,7 +139,7 @@ pub(super) fn render_modal(
     app: &App,
     theme: Theme,
     text: &TextCache,
-) {
+) -> u16 {
     let lines = app.selected_row().map_or_else(empty_lines, |entry| {
         modal_lines(
             entry,
@@ -155,48 +155,24 @@ pub(super) fn render_modal(
             theme.protected(),
         )
     });
-    let block = Block::bordered()
-        .title("Port Details")
-        .title_style(theme.title());
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-
-    let warning_rows = warning.as_ref().map_or(0, |warning| {
-        wrapped_rows(&warning.to_string(), usize::from(inner.width))
-    });
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(1),
-            Constraint::Length(u16::try_from(warning_rows).unwrap_or(u16::MAX)),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-    let total_rows = rendered_rows(&lines, usize::from(chunks[0].width));
-    let max_scroll = total_rows.saturating_sub(usize::from(chunks[0].height));
-    let scroll = usize::from(app.modal_scroll()).min(max_scroll);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
-            .wrap(Wrap { trim: false }),
-        chunks[0],
-    );
-    if let Some(warning) = warning {
-        frame.render_widget(
-            Paragraph::new(warning).wrap(Wrap { trim: false }),
-            chunks[1],
-        );
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Up/Down", theme.key()),
-            Span::raw(" scroll  "),
-            Span::styled("Esc", theme.key()),
-            Span::raw(" closes"),
-        ])),
-        chunks[2],
-    );
+    let footer = Line::from(vec![
+        Span::styled("Up/Down", theme.key()),
+        Span::raw(" scroll  "),
+        Span::styled("Esc", theme.key()),
+        Span::raw(" closes"),
+    ]);
+    render_scrollable_modal(
+        frame,
+        area,
+        ScrollableModal {
+            title: "Port Details",
+            lines,
+            warning,
+            footer,
+        },
+        app.modal_scroll(),
+        theme,
+    )
 }
 
 fn panel_lines<'a>(

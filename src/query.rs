@@ -122,40 +122,48 @@ pub(crate) fn query_view_indices_by<'a>(
     mut view_at: impl FnMut(usize) -> PortEntryView<'a>,
     options: QueryOptions<'_>,
 ) -> Result<QueryIndexResult, QueryError> {
+    query_view_indices_dyn(entry_count, &mut view_at, options)
+}
+
+fn query_view_indices_dyn<'a>(
+    entry_count: usize,
+    view_at: &mut dyn FnMut(usize) -> PortEntryView<'a>,
+    options: QueryOptions<'_>,
+) -> Result<QueryIndexResult, QueryError> {
     let prepared = prepare_query(options)?;
     let filter_plan = QueryFilterPlan::new(&options, &prepared);
     let (indices, hidden_system_process_count) = match options.sort_mode {
         SortMode::Port => collect_sorted_indices(
             entry_count,
-            &mut view_at,
+            view_at,
             filter_plan,
             |_, _| (),
             |(), (), _| Ordering::Equal,
         ),
         SortMode::Pid => collect_sorted_indices(
             entry_count,
-            &mut view_at,
+            view_at,
             filter_plan,
             |entry, _| entry.pid,
             |left, right, _| (left.is_none(), left).cmp(&(right.is_none(), right)),
         ),
         SortMode::Protocol => collect_sorted_indices(
             entry_count,
-            &mut view_at,
+            view_at,
             filter_plan,
             |entry, _| entry.protocol,
             |left, right, _| left.cmp(right),
         ),
         SortMode::Process => collect_sorted_indices(
             entry_count,
-            &mut view_at,
+            view_at,
             filter_plan,
             |entry, normalization| entry.process_name.map(|name| normalization.key(name)),
             |left, right, normalization| compare_normalized_keys(*left, *right, normalization),
         ),
         SortMode::Parent => collect_sorted_indices(
             entry_count,
-            &mut view_at,
+            view_at,
             filter_plan,
             |entry, normalization| ParentSortKey {
                 normalized_name: entry
@@ -172,7 +180,7 @@ pub(crate) fn query_view_indices_by<'a>(
         ),
         SortMode::Scope => collect_sorted_indices(
             entry_count,
-            &mut view_at,
+            view_at,
             filter_plan,
             |entry, _| entry.scope(),
             |left, right, _| left.cmp(right),
@@ -412,7 +420,7 @@ fn entry_matches<'value, 'needle>(
 
 fn collect_sorted_indices<'value, 'needle, K>(
     entry_count: usize,
-    view_at: &mut impl FnMut(usize) -> PortEntryView<'value>,
+    view_at: &mut dyn FnMut(usize) -> PortEntryView<'value>,
     filter_plan: QueryFilterPlan<'needle>,
     mut primary_key: impl FnMut(PortEntryView<'value>, &mut NormalizationCache<'value>) -> K,
     compare_primary: impl Fn(&K, &K, &NormalizationCache<'value>) -> Ordering,
@@ -537,37 +545,52 @@ fn misspelled_field(field: &str, capabilities: QueryCapabilities) -> Option<&'st
         "family",
         "state",
     ];
+    // Longest field in FIELDS is "protected" (9 bytes); a token more than 2
+    // bytes longer cannot be within edit distance 2 of any field name.
+    const MAX_CANDIDATE_LEN: usize = 9;
     if field.len() < 3
+        || field.len() > MAX_CANDIDATE_LEN + 2
         || !field
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
     {
         return None;
     }
+    // Short prefixes like `api:8080`, `php:9000`, `git:9418`, or `uid:1000`
+    // are within Levenshtein distance 2 of `pid`/`port`. Restrict <=4-byte
+    // tokens to distance 1 so common plain colon searches stay plain text.
+    let max_distance = if field.len() <= 4 { 1 } else { 2 };
     FIELDS
         .into_iter()
         .filter(|candidate| capabilities.state || *candidate != "state")
         .map(|candidate| (edit_distance(field, candidate), candidate))
-        .filter(|(distance, _)| *distance <= 2)
+        .filter(|(distance, _)| *distance <= max_distance)
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, candidate)| candidate)
 }
 
-/// Levenshtein distance between two short ASCII strings.
+/// Levenshtein distance between two short ASCII strings (`right.len() <= 9`),
+/// using fixed stack buffers.
 fn edit_distance(left: &str, right: &str) -> usize {
+    const MAX_COLS: usize = 10; // MAX_CANDIDATE_LEN (9) + 1
     let right = right.as_bytes();
-    let mut previous = (0..=right.len()).collect::<Vec<_>>();
-    for (row, left_byte) in left.bytes().enumerate() {
-        let mut current = vec![row + 1; right.len() + 1];
-        for (column, right_byte) in right.iter().enumerate() {
-            let substitution = previous[column] + usize::from(left_byte != *right_byte);
-            current[column + 1] = substitution
-                .min(previous[column + 1] + 1)
-                .min(current[column] + 1);
-        }
-        previous = current;
+    debug_assert!(right.len() < MAX_COLS);
+    let cols = right.len() + 1;
+
+    let mut prev = [0usize; MAX_COLS];
+    for (column, slot) in prev[..cols].iter_mut().enumerate() {
+        *slot = column;
     }
-    previous[right.len()]
+    let mut curr = [0usize; MAX_COLS];
+    for (row, left_byte) in left.bytes().enumerate() {
+        curr[0] = row + 1;
+        for (column, &right_byte) in right.iter().enumerate() {
+            let substitution = prev[column] + usize::from(left_byte != right_byte);
+            curr[column + 1] = substitution.min(prev[column + 1] + 1).min(curr[column] + 1);
+        }
+        prev[..cols].copy_from_slice(&curr[..cols]);
+    }
+    prev[right.len()]
 }
 
 fn parse_pid(value: &str) -> Result<FilterTerm, QueryError> {
@@ -1159,6 +1182,12 @@ mod tests {
             "node:18",
             "127.0.0.1:5432",
             "http://x",
+            "api:8080",
+            "php:9000",
+            "git:9418",
+            "bot:3000",
+            "red:6379",
+            "for:3000",
         ] {
             assert!(
                 super::parse_filter_text(plain, QueryCapabilities::LIST).is_ok(),

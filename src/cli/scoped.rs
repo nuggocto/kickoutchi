@@ -142,7 +142,7 @@ where
         }
     };
 
-    let root =
+    let mut root =
         match resolve_scoped_kill_root(args, config, entries, &snapshot, &mut io.collect_context) {
             Ok(target) => target,
             Err(reason) => return reason,
@@ -151,6 +151,9 @@ where
         Ok(preview) => preview,
         Err(reason) => return reason,
     };
+    if let Err(reason) = bind_preview_root_identity(&mut root, &preview, &snapshot) {
+        return reason;
+    }
 
     if let Some(reason) = scoped_preflight_refusal(&preview, "tree") {
         return reason;
@@ -248,7 +251,7 @@ fn run_windows_tree_kill_with<RootHandle>(
             return ExitReason::Failure;
         }
     };
-    let root =
+    let mut root =
         match resolve_scoped_kill_root(args, config, entries, &snapshot, &mut io.collect_context) {
             Ok(target) => target,
             Err(reason) => return reason,
@@ -257,6 +260,9 @@ fn run_windows_tree_kill_with<RootHandle>(
         Ok(preview) => preview,
         Err(reason) => return reason,
     };
+    if let Err(reason) = bind_preview_root_identity(&mut root, &preview, &snapshot) {
+        return reason;
+    }
 
     if let Some(reason) = scoped_preflight_refusal(&preview, "tree") {
         return reason;
@@ -363,19 +369,13 @@ fn windows_fresh_tree_gates(
         .map_err(crate::tree::windows::WindowsTreeKillOutcome::from_precommit_outcome)?;
     fresh_tree_yes_outcome(root, &preview, confirmation)
         .map_err(crate::tree::windows::WindowsTreeKillOutcome::from_precommit_outcome)?;
+    fresh_scope_metadata_outcome(root, &preview, snapshot)
+        .map_err(crate::tree::windows::WindowsTreeKillOutcome::from_precommit_outcome)?;
     let preview_nodes = preview.preview_nodes(preview.len());
     let preview_pids = preview_nodes
         .iter()
         .map(|node| node.pid)
         .collect::<std::collections::HashSet<_>>();
-    if let Some(pid) = preview_nodes.iter().find_map(|node| {
-        let info = snapshot.iter().find(|info| info.pid == node.pid)?;
-        (info.process_name.is_none() || info.start_time_marker.is_none()).then_some(info.pid)
-    }) {
-        return Err(crate::tree::windows::WindowsTreeKillOutcome::Refused(
-            TreeRefusal::PartialMetadata { pid },
-        ));
-    }
     if let Some(pid) = snapshot
         .iter()
         .filter(|info| !preview_pids.contains(&info.pid))
@@ -663,7 +663,31 @@ fn fresh_tree_gates(
     .map_err(tree::plan_error_outcome)?;
     tree::preflight_outcome(&preview)?;
     tree::root_protection_outcome(&preview, confirmation.protected_root_confirmed())?;
+    fresh_scope_metadata_outcome(root, &preview, snapshot)?;
     fresh_tree_yes_outcome(root, &preview, confirmation)
+}
+
+fn fresh_scope_metadata_outcome(
+    root: &KillTarget,
+    preview: &tree::ProcessTreeTarget,
+    snapshot: &[tree::TreeProcessInfo],
+) -> Result<(), tree::TreeKillOutcome> {
+    if let Some(expected_name) = root.process_name.as_deref()
+        && preview.root().and_then(|node| node.process_name.as_deref()) != Some(expected_name)
+    {
+        return Err(tree::TreeKillOutcome::TargetChanged { pid: root.pid });
+    }
+    if let Some(pid) = preview
+        .preview_nodes(preview.len())
+        .iter()
+        .find_map(|node| {
+            let info = snapshot.iter().find(|info| info.pid == node.pid)?;
+            (info.process_name.is_none() || info.start_time_marker.is_none()).then_some(info.pid)
+        })
+    {
+        return Err(tree::TreeKillOutcome::PartialMetadata { pid });
+    }
+    Ok(())
 }
 
 fn fresh_tree_yes_outcome(
@@ -753,6 +777,55 @@ fn revalidate_portless_tree_root(
         });
     }
     Ok(fresh)
+}
+
+/// Bind preview-discovered root protection and name to `root` before printing
+/// the banner or prompting for confirmation.
+///
+/// When the initial socket row lacked a process name and the preview identifies
+/// a protected root, copying only `root.protected` would allow a later exec
+/// into a different protected program (same PID, start marker, and port) to
+/// pass revalidation. Verify that the preview snapshot's start marker matches
+/// `root` first, then bind `root.process_name` so revalidation requires that
+/// exact previewed name.
+fn bind_preview_root_identity(
+    root: &mut KillTarget,
+    preview: &tree::ProcessTreeTarget,
+    snapshot: &[tree::TreeProcessInfo],
+) -> Result<(), ExitReason> {
+    let Some(preview_root) = preview.root() else {
+        return Ok(());
+    };
+    if !preview_root.protected {
+        return Ok(());
+    }
+    let snapshot_marker = snapshot
+        .iter()
+        .find(|info| info.pid == root.pid)
+        .and_then(|info| info.start_time_marker);
+    match (root.process_start_time_marker, snapshot_marker) {
+        (Some(selected), Some(previewed)) if selected != previewed => {
+            stderr_println!(
+                "error: process identity changed at PID {}; refusing to signal",
+                root.pid
+            );
+            return Err(ExitReason::Failure);
+        }
+        (Some(_), Some(_)) => {
+            root.protected = true;
+            if root.process_name.is_none()
+                && let Some(name) = preview_root.process_name.as_deref()
+            {
+                root.process_name = Some(name.to_owned());
+            }
+        }
+        _ => {
+            // Keep fail-closed protection so `--yes` cannot bypass confirmation
+            // without binding an unverified name.
+            root.protected = true;
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a tree or group that fails a pre-flight rule, before any signal is
@@ -991,7 +1064,7 @@ where
         }
     };
 
-    let root =
+    let mut root =
         match resolve_scoped_kill_root(args, config, entries, &snapshot, &mut io.collect_context) {
             Ok(target) => target,
             Err(reason) => return reason,
@@ -1019,6 +1092,9 @@ where
             return ExitReason::Failure;
         }
     };
+    if let Err(reason) = bind_preview_root_identity(&mut root, group.members(), &snapshot) {
+        return reason;
+    }
 
     if let Some(reason) = scoped_preflight_refusal(group.members(), "group") {
         return reason;
@@ -1323,6 +1399,7 @@ fn fresh_group_gates(
         group.members(),
         confirmed_group.confirmation.protected_root_confirmed(),
     )?;
+    fresh_scope_metadata_outcome(root, group.members(), snapshot)?;
     if confirmed_group.confirmation.prompt_skipped()
         && !group_yes_skip_allowed(root, group.members())
     {

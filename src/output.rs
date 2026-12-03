@@ -32,15 +32,10 @@ const MISSING: &str = "-";
 /// hold. `write_cells` clamps against this length rather than relying on the
 /// argument, so an unforeseen column can never index past the end.
 ///
-/// The widest cell is a process name: addresses, ports, PIDs, states and
-/// protocols are short, and labels are clipped to
-/// [`crate::labels::LABEL_DISPLAY_MAX_COLUMNS`]. Process names are capped at
-/// [`crate::observation::PROCESS_NAME_MAX_BYTES`] by the metadata budget, and a
-/// sanitized string's terminal width never exceeds its byte length. Every
-/// width-2 scalar starts at U+1100 and needs three UTF-8 bytes, so this
-/// length is an upper bound on any padding request.
-const PADDING: [u8; crate::observation::PROCESS_NAME_MAX_BYTES] =
-    [b' '; crate::observation::PROCESS_NAME_MAX_BYTES];
+/// Chunk of spaces used for column padding without embedding a multi-kilobyte
+/// static table in `.rodata`.
+const PADDING_CHUNK: [u8; 64] = [b' '; 64];
+const MAX_PADDING_WIDTH: usize = crate::observation::PROCESS_NAME_MAX_BYTES;
 
 /// Render entries as a plain-text table, columns padded to fit their content.
 ///
@@ -52,50 +47,47 @@ pub(crate) fn write_view_table<'a>(
     indices: &[usize],
     show_labels: bool,
 ) -> std::io::Result<()> {
-    if show_labels {
-        return write_labeled_view_table(writer, view_at, indices);
-    }
-
     // Each column grows to its widest cell. The model's own types keep content
     // in check (addresses, ports, PIDs, short comm-style names), so there's no
     // need for a width cap. Command lines are not table columns.
     // Widths are terminal columns, not bytes: `sanitize` keeps visible Unicode,
     // and an accented or CJK process name occupies fewer/more columns than its
     // byte length suggests.
-    let mut widths: [usize; COLUMN_COUNT] = HEADERS.map(UnicodeWidthStr::width);
-    for &index in indices {
-        update_widths(&view_at(index), &mut widths);
+    let column_count = if show_labels {
+        LABELED_COLUMN_COUNT
+    } else {
+        COLUMN_COUNT
+    };
+    let headers: &[&str] = if show_labels {
+        &LABELED_HEADERS
+    } else {
+        &HEADERS
+    };
+    let mut widths = [0usize; LABELED_COLUMN_COUNT];
+    for (slot, header) in widths.iter_mut().zip(headers.iter()) {
+        *slot = header.width();
     }
-
-    write_cells(writer, HEADERS, &widths)?;
-    writer.write_all(b"\n")?;
-    for &index in indices {
-        write_entry(writer, &view_at(index), &widths)?;
-        writer.write_all(b"\n")?;
-    }
-    Ok(())
-}
-
-fn write_labeled_view_table<'a>(
-    writer: &mut impl Write,
-    view_at: impl Fn(usize) -> PortEntryView<'a>,
-    indices: &[usize],
-) -> std::io::Result<()> {
-    let mut widths: [usize; LABELED_COLUMN_COUNT] = LABELED_HEADERS.map(UnicodeWidthStr::width);
     for &index in indices {
         let entry = &view_at(index);
-        update_widths(entry, &mut widths);
-        widths[6] = widths[6].max(
-            entry
-                .label
-                .map_or(1, |label| label_display_text(label).width()),
-        );
+        update_widths(entry, &mut widths[..column_count]);
+        if show_labels {
+            widths[6] = widths[6].max(
+                entry
+                    .label
+                    .map_or(1, |label| label_display_text(label).width()),
+            );
+        }
     }
 
-    write_cells(writer, LABELED_HEADERS, &widths)?;
+    write_cells(writer, headers, &widths[..column_count])?;
     writer.write_all(b"\n")?;
     for &index in indices {
-        write_labeled_entry(writer, &view_at(index), &widths)?;
+        write_entry(
+            writer,
+            &view_at(index),
+            &widths[..column_count],
+            show_labels,
+        )?;
         writer.write_all(b"\n")?;
     }
     Ok(())
@@ -132,68 +124,49 @@ fn update_widths(entry: &PortEntryView<'_>, widths: &mut [usize]) {
 fn write_entry(
     writer: &mut impl Write,
     entry: &PortEntryView<'_>,
-    widths: &[usize; COLUMN_COUNT],
+    widths: &[usize],
+    show_labels: bool,
 ) -> std::io::Result<()> {
     let address = human_address_text(entry.local_addr, entry.ipv6_scope);
     let port = entry.local_port.to_string();
     let pid = entry.pid.map(|pid| pid.to_string());
     let process = entry.process_name.map(sanitize);
-    write_cells(
-        writer,
-        [
-            entry.protocol.label(),
-            &address,
-            &port,
-            pid.as_deref().unwrap_or(MISSING),
-            process.as_deref().unwrap_or(MISSING),
-            entry.state.label(),
-        ],
-        widths,
-    )
+    let label = show_labels
+        .then(|| entry.label.map(label_display_text))
+        .flatten();
+    let cells = [
+        entry.protocol.label(),
+        &address,
+        &port,
+        pid.as_deref().unwrap_or(MISSING),
+        process.as_deref().unwrap_or(MISSING),
+        entry.state.label(),
+        label.as_deref().unwrap_or(MISSING),
+    ];
+    let column_count = if show_labels {
+        LABELED_COLUMN_COUNT
+    } else {
+        COLUMN_COUNT
+    };
+    write_cells(writer, &cells[..column_count], widths)
 }
 
-fn write_labeled_entry(
-    writer: &mut impl Write,
-    entry: &PortEntryView<'_>,
-    widths: &[usize; LABELED_COLUMN_COUNT],
-) -> std::io::Result<()> {
-    let address = human_address_text(entry.local_addr, entry.ipv6_scope);
-    let port = entry.local_port.to_string();
-    let pid = entry.pid.map(|pid| pid.to_string());
-    let process = entry.process_name.map(sanitize);
-    let label = entry.label.map(label_display_text);
-    write_cells(
-        writer,
-        [
-            entry.protocol.label(),
-            &address,
-            &port,
-            pid.as_deref().unwrap_or(MISSING),
-            process.as_deref().unwrap_or(MISSING),
-            entry.state.label(),
-            label.as_deref().unwrap_or(MISSING),
-        ],
-        widths,
-    )
-}
-
-fn write_cells<const N: usize>(
-    writer: &mut impl Write,
-    cells: [&str; N],
-    widths: &[usize; N],
-) -> std::io::Result<()> {
-    for (index, (cell, width)) in cells.into_iter().zip(widths.iter()).enumerate() {
+fn write_cells(writer: &mut impl Write, cells: &[&str], widths: &[usize]) -> std::io::Result<()> {
+    debug_assert_eq!(cells.len(), widths.len());
+    let last = cells.len().saturating_sub(1);
+    for (index, (&cell, &width)) in cells.iter().zip(widths.iter()).enumerate() {
         if index > 0 {
             writer.write_all(b"  ")?;
         }
         writer.write_all(cell.as_bytes())?;
         // Do not add trailing spaces after the last column.
-        if index < N - 1 {
-            // Clamped, not asserted: the bound documented on PADDING holds, but
-            // a misaligned column is a cosmetic bug while an out-of-range slice
-            // is a panic in the middle of writing a row.
-            let remaining = width.saturating_sub(cell.width()).min(PADDING.len());
-            writer.write_all(&PADDING[..remaining])?;
+        if index < last {
+            let mut remaining = width.saturating_sub(cell.width()).min(MAX_PADDING_WIDTH);
+            while remaining > 0 {
+                let chunk = remaining.min(PADDING_CHUNK.len());
+                writer.write_all(&PADDING_CHUNK[..chunk])?;
+                remaining -= chunk;
+            }
         }
     }
     Ok(())

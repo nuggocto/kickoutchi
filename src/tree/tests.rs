@@ -2279,3 +2279,32 @@ fn newly_protected_final_evidence_refuses_before_any_delivery() {
             .any(|event| matches!(event, Event::Deliver(_, _)))
     );
 }
+
+#[test]
+fn root_name_change_in_fresh_delivery_evidence_refuses_with_target_changed() {
+    let root = root_target(100, "node", 10);
+    let snapshot = vec![info(100, Some(500), "node", 10)];
+    let mut ops = FakeOps::new(vec![snapshot]);
+    ops.fresh_evidence.insert(
+        100,
+        Ok(FreshProcessEvidence {
+            pid: 100,
+            start_marker: crate::observation::ProcessStartMarker::linux(10)
+                .expect("nonzero marker"),
+            name: "other-unprotected".to_owned(),
+            executable_name: None,
+        }),
+    );
+
+    let outcome = execute_tree_kill(
+        &root,
+        KillMode::Terminate,
+        &[],
+        Platform::Linux,
+        auth(),
+        &mut ops,
+    );
+
+    assert_eq!(outcome, TreeKillOutcome::TargetChanged { pid: 100 });
+    assert_eq!(ops.delivered_pids(), [] as [u32; 0]);
+}

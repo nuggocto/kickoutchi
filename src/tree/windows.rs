@@ -244,17 +244,19 @@ fn execute_tree_kill_with<Api: WindowsTreeApi>(
     );
 
     let mut sweep_passes_remaining = WINDOWS_TREE_SWEEP_PASSES;
-    if let Err(outcome) = sweep_committed_tree(
-        api,
-        &job,
-        root.pid,
-        protected_names,
-        authorization.prompt_skipped(),
-        &mut members,
-        &mut assigned,
-        &mut report,
-        &mut sweep_passes_remaining,
-    ) {
+    if !report.termination_state.is_withheld()
+        && let Err(outcome) = sweep_committed_tree(
+            api,
+            &job,
+            root.pid,
+            protected_names,
+            authorization.prompt_skipped(),
+            &mut members,
+            &mut assigned,
+            &mut report,
+            &mut sweep_passes_remaining,
+        )
+    {
         record_post_commit_issue(&mut report, outcome);
     }
 
@@ -1642,10 +1644,14 @@ fn query_job_process_ids(job: &RealJobHandle) -> Result<Vec<u32>, JobMembershipE
             if matches!(
                 windows_error_code(&error),
                 Some(ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA)
-            ) && capacity < MAX_TREE_PROCESSES
-            {
-                capacity = capacity.saturating_mul(2).min(MAX_TREE_PROCESSES);
-                continue;
+            ) {
+                if capacity < MAX_TREE_PROCESSES {
+                    capacity = capacity.saturating_mul(2).min(MAX_TREE_PROCESSES);
+                    continue;
+                }
+                return Err(JobMembershipError::Oversized {
+                    limit: MAX_TREE_PROCESSES,
+                });
             }
             return Err(JobMembershipError::Unreadable(format!(
                 "QueryInformationJobObject(JobObjectBasicProcessIdList) failed: {error}"

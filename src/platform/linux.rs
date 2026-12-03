@@ -660,7 +660,28 @@ struct ProcessMetadata {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ProcessStatus {
     parent_pid: Option<u32>,
-    owner_uid: Option<u32>,
+    real_uid: Option<u32>,
+    effective_uid: Option<u32>,
+}
+
+impl ProcessStatus {
+    /// UID used for owner display and owner-mismatch confirmation gates.
+    ///
+    /// For normal processes (`real_uid == effective_uid`), returns that UID.
+    /// For mixed-credential processes (for example, setuid-root with
+    /// `real_uid = 1000, effective_uid = 0`), returns whichever credential
+    /// differs from `caller_uid` (preferring `effective_uid` when both differ)
+    /// so neither a root caller nor a non-root caller skips owner-mismatch
+    /// confirmation.
+    const fn owner_uid_for_caller(self, caller_uid: u32) -> Option<u32> {
+        match (self.real_uid, self.effective_uid) {
+            (Some(_), Some(effective)) if effective != caller_uid => Some(effective),
+            (Some(real), Some(_)) if real != caller_uid => Some(real),
+            (Some(_), Some(effective)) => Some(effective),
+            (Some(real), None) => Some(real),
+            (None, effective) => effective,
+        }
+    }
 }
 
 pub(crate) fn collect_process_context(pid: u32) -> ProcessContext {
@@ -813,11 +834,6 @@ fn read_socket_table_bounded(
     }
 }
 
-fn read_bounded_text(path: &Path, max_bytes: usize) -> std::io::Result<String> {
-    String::from_utf8(read_bounded_bytes(path, max_bytes)?)
-        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
-}
-
 fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     read_bounded_bytes_with_overflow_kind(path, max_bytes, ErrorKind::InvalidData)
 }
@@ -888,11 +904,12 @@ fn parse_socket_table(
         if records.len() >= max_records {
             return Err(SocketParseError::SocketObservationLimitExceeded);
         }
-        match parse_socket_line(line, protocol, address_family, clock_ticks_per_second) {
-            Ok(Some(record)) => records.push(record),
-            Ok(None) => {}
-            Err(error) => return Err(error),
-        }
+        records.push(parse_socket_line(
+            line,
+            protocol,
+            address_family,
+            clock_ticks_per_second,
+        )?);
     }
     Ok(records)
 }
@@ -902,7 +919,7 @@ fn parse_socket_line(
     protocol: Protocol,
     address_family: AddressFamily,
     clock_ticks_per_second: Option<u64>,
-) -> Result<Option<SocketRecord>, SocketParseError> {
+) -> Result<SocketRecord, SocketParseError> {
     let mut fields = line.split_whitespace();
     let _slot = fields
         .next()
@@ -964,7 +981,7 @@ fn parse_socket_line(
         Protocol::Udp => None,
     };
 
-    Ok(Some(SocketRecord {
+    Ok(SocketRecord {
         protocol,
         local_addr,
         local_port,
@@ -974,7 +991,7 @@ fn parse_socket_line(
         // A hint for explanations only, so a malformed value is dropped
         // instead of failing collection.
         uid: uid_text.parse::<u32>().ok(),
-    }))
+    })
 }
 
 const fn linux_tcp_state(native_state: u32) -> ObservationSocketState {
@@ -1193,7 +1210,8 @@ fn scan_process_ids(
                 }
             },
         };
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
             continue;
         };
         let Ok(pid) = name.parse::<u32>() else {
@@ -1240,24 +1258,51 @@ impl ProcVisibilityIssue {
 }
 
 fn check_proc_visibility(proc_root: &Path) -> Result<(), ProcVisibilityIssue> {
-    let mounts = read_bounded_text(&proc_root.join("mounts"), MAX_STATUS_BYTES)
+    // Parse `/proc/mounts` as raw bytes: Linux's `mangle_path` only escapes
+    // whitespace and backslashes, so an unrelated mountpoint with non-UTF-8
+    // bytes must not invalidate visibility checks for `/proc`.
+    let mounts = read_bounded_bytes(&proc_root.join("mounts"), MAX_STATUS_BYTES)
         .map_err(ProcVisibilityIssue::UnreadableMounts)?;
     let proc_root = proc_root.as_os_str().as_bytes();
-    let mut matching_options = None;
-    for line in mounts.lines() {
-        let fields = line.split_whitespace().collect::<Vec<_>>();
-        if fields.len() != 6
-            || fields[4].parse::<u32>().is_err()
-            || fields[5].parse::<u32>().is_err()
+    let mut matching_options: Option<(&[u8], &[u8])> = None;
+    for raw_line in mounts.split(|&byte| byte == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty());
+        let (Some(_source), Some(target), Some(fstype), Some(options), Some(freq), Some(passno)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(ProcVisibilityIssue::UnprovenMounts(
+                "malformed mount entry in /proc/mounts",
+            ));
+        };
+        if fields.next().is_some()
+            || std::str::from_utf8(freq)
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_none()
+            || std::str::from_utf8(passno)
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_none()
         {
             return Err(ProcVisibilityIssue::UnprovenMounts(
                 "malformed mount entry in /proc/mounts",
             ));
         }
-        if fields[1].as_bytes() != proc_root {
+        if target != proc_root {
             continue;
         }
-        if matching_options.replace((fields[2], fields[3])).is_some() {
+        if matching_options.replace((fstype, options)).is_some() {
             return Err(ProcVisibilityIssue::UnprovenMounts(
                 "duplicate /proc mount entry in /proc/mounts",
             ));
@@ -1269,11 +1314,14 @@ fn check_proc_visibility(proc_root: &Path) -> Result<(), ProcVisibilityIssue> {
             "no matching /proc mount entry in /proc/mounts",
         ));
     };
-    if filesystem != "proc" {
+    if filesystem != b"proc" {
         return Err(ProcVisibilityIssue::UnprovenMounts(
             "mount point is not a proc filesystem",
         ));
     }
+    let options = std::str::from_utf8(options).map_err(|_| {
+        ProcVisibilityIssue::UnprovenMounts("non-UTF-8 mount options on /proc mount")
+    })?;
 
     let mut hidepid = None;
     for option in options.split(',') {
@@ -1590,31 +1638,39 @@ fn read_link_bounded(path: &Path, max_bytes: usize) -> std::io::Result<PathBuf> 
     })?;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))?;
-    let mut bytes = vec![0_u8; read_capacity];
-    let written = unsafe {
-        // SAFETY: `path` is NUL terminated, `bytes` is writable for its length
-        // bytes, and readlink does not retain either pointer.
-        libc::readlink(path.as_ptr(), bytes.as_mut_ptr().cast(), bytes.len())
-    };
-    if written < 0 {
-        return Err(std::io::Error::last_os_error());
+    let mut capacity = 4096usize.min(read_capacity);
+    loop {
+        let mut bytes = vec![0_u8; capacity];
+        let written = unsafe {
+            // SAFETY: `path` is NUL terminated, `bytes` is writable for its length
+            // bytes, and readlink does not retain either pointer.
+            libc::readlink(path.as_ptr(), bytes.as_mut_ptr().cast(), bytes.len())
+        };
+        if written < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let written = usize::try_from(written).expect("non-negative readlink size fits usize");
+        if written > max_bytes {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!("symlink target exceeds {max_bytes} byte limit"),
+            ));
+        }
+        if written == bytes.len() && capacity < read_capacity {
+            capacity = capacity.saturating_mul(2).min(read_capacity);
+            continue;
+        }
+        bytes.truncate(written);
+        return Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
     }
-    let written = usize::try_from(written).expect("non-negative readlink size fits usize");
-    if written > max_bytes {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidData,
-            format!("symlink target exceeds {max_bytes} byte limit"),
-        ));
-    }
-    bytes.truncate(written);
-    Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
 }
 
 fn collect_process_context_from(proc_root: &Path, pid: u32) -> ProcessContext {
     let process_dir = proc_root.join(pid.to_string());
+    let caller_uid = crate::process::current_user_id();
     let owner_uid = read_process_status(&process_dir.join("status"))
         .ok()
-        .and_then(|status| status.owner_uid);
+        .and_then(|status| status.owner_uid_for_caller(caller_uid));
     let process_start_time_marker = read_process_start_time_ticks(&process_dir.join("stat"))
         .ok()
         .and_then(|ticks| ProcessStartMarker::linux(ticks).ok());
@@ -1912,35 +1968,40 @@ fn collect_tree_process_infos_with_visibility(
         source,
     })?;
 
+    let caller_uid = crate::process::current_user_id();
     let mut infos = Vec::with_capacity(pids.len());
     for pid in pids {
         let process_dir = proc_root.join(pid.to_string());
         let Some(status) = read_tree_status(&process_dir.join("status"))? else {
             continue;
         };
-        let Some(process_name) = read_tree_process_name(&process_dir)? else {
+        let TreeProcessNameRead::Found(process_name) = read_tree_process_name(&process_dir)? else {
             continue;
         };
         let Some(stat) = read_tree_stat(&process_dir.join("stat"))? else {
             continue;
         };
+        // Take `parent_pid`, `process_group`, and `start_time_marker` from the
+        // same `/proc/<pid>/stat` read so PID reuse between `status` and `stat`
+        // cannot pair a previous process's PPid with a new process's marker.
         infos.push(TreeProcessInfo {
             pid,
-            parent_pid: status.parent_pid,
+            parent_pid: stat.parent_pid,
             unverified_parent_pid: None,
             parent_process_name: None,
-            process_name: Some(process_name),
+            process_name,
             executable_name: None,
             start_time_marker: Some(stat.start_time_marker),
-            owner_uid: status.owner_uid,
+            owner_uid: status.owner_uid_for_caller(caller_uid),
             process_group: stat.process_group,
         });
     }
     Ok(infos)
 }
 
-/// The two `stat` fields the tree snapshot carries, read in one pass.
+/// The three `stat` fields the tree snapshot carries, read in one pass.
 struct TreeStat {
+    parent_pid: Option<u32>,
     start_time_marker: ProcessStartMarker,
     process_group: Option<u32>,
 }
@@ -1960,15 +2021,24 @@ fn process_vanished(error: &std::io::Error) -> bool {
     error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
-fn read_tree_process_name(process_dir: &Path) -> Result<Option<String>, CollectorError> {
+enum TreeProcessNameRead {
+    Found(Option<String>),
+    Vanished,
+}
+
+/// Read `/proc/<pid>/comm` for a tree snapshot.
+///
+/// Returns [`TreeProcessNameRead::Vanished`] when the process disappeared
+/// before the read, and [`TreeProcessNameRead::Found`]`(None)` when
+/// `/proc/<pid>/comm` was readable but empty (for example after
+/// `prctl(PR_SET_NAME, "")`). Leaving an empty name as `None` prevents an
+/// unrelated host process from aborting the snapshot while still failing closed
+/// if that PID is in the target tree or group.
+fn read_tree_process_name(process_dir: &Path) -> Result<TreeProcessNameRead, CollectorError> {
     let path = process_dir.join("comm");
     match read_process_name(process_dir) {
-        Ok(Some(name)) => Ok(Some(name)),
-        Ok(None) => Err(CollectorError::Read {
-            path,
-            source: std::io::Error::new(ErrorKind::InvalidData, "empty process name"),
-        }),
-        Err(error) if process_vanished(&error) => Ok(None),
+        Ok(name) => Ok(TreeProcessNameRead::Found(name)),
+        Err(error) if process_vanished(&error) => Ok(TreeProcessNameRead::Vanished),
         Err(source) => Err(CollectorError::Read { path, source }),
     }
 }
@@ -1984,11 +2054,17 @@ fn read_tree_stat(path: &Path) -> Result<Option<TreeStat>, CollectorError> {
             });
         }
     };
-    // Both fields are kill-safety data and fail closed: group kill derives its
-    // membership from the group ID, so an unreadable group would be a silent
-    // hole in the member set, exactly like a missing start marker would be a
-    // hole in identity verification. Group 0 is the kernel's own group and is
-    // not targetable, so it maps to "no targetable group" rather than an error.
+    // These fields are kill-safety data and fail closed: tree/group kills
+    // derive membership from PPid/pgrp, so an unreadable value would be a
+    // silent hole in the member set, exactly like a missing start marker would
+    // be a hole in identity verification. Group 0 is the kernel's own group
+    // and is not targetable, so it maps to `None` rather than an error.
+    let Some(parent_pid) = parse_stat_u32_field(&bytes, 1) else {
+        return Err(CollectorError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(ErrorKind::InvalidData, "parent PID is unreadable"),
+        });
+    };
     let start_time_marker = parse_process_start_time_ticks(&bytes)
         .and_then(|ticks| {
             ProcessStartMarker::linux(ticks)
@@ -2005,6 +2081,7 @@ fn read_tree_stat(path: &Path) -> Result<Option<TreeStat>, CollectorError> {
         });
     };
     Ok(Some(TreeStat {
+        parent_pid: (parent_pid != 0).then_some(parent_pid),
         start_time_marker,
         process_group: (process_group != 0).then_some(process_group),
     }))
@@ -2014,11 +2091,15 @@ fn read_stat_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     read_bounded_bytes(path, MAX_STAT_BYTES)
 }
 
+fn parse_stat_u32_field(bytes: &[u8], index: usize) -> Option<u32> {
+    let value = stat_field(bytes, index).ok()?;
+    std::str::from_utf8(value).ok()?.parse::<u32>().ok()
+}
+
 /// Process group ID from `/proc/<pid>/stat`: field 5 overall, so the third
 /// token after the `") "` comm terminator (state, ppid, pgrp).
 fn parse_process_group_id(bytes: &[u8]) -> Option<u32> {
-    let value = stat_field(bytes, 2).ok()?;
-    std::str::from_utf8(value).ok()?.parse::<u32>().ok()
+    parse_stat_u32_field(bytes, 2)
 }
 
 fn process_ancestor_pids_from(proc_root: &Path, pid: u32) -> HashSet<u32> {
@@ -2095,22 +2176,28 @@ fn parse_process_status(bytes: &[u8]) -> std::io::Result<ProcessStatus> {
     for line in bytes.split(|&byte| byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if let Some(value) = line.strip_prefix(b"PPid:") {
-            status.parent_pid = Some(parse_status_u32(value)?);
+            status.parent_pid = Some(parse_status_u32_field(value, 0)?);
         } else if let Some(value) = line.strip_prefix(b"Uid:") {
-            status.owner_uid = Some(parse_status_u32(value)?);
+            // `/proc/<pid>/status` lists `real effective saved filesystem` UIDs.
+            // Keep both real and effective UIDs so mixed-credential targets
+            // still trigger owner-mismatch warnings for both root and non-root
+            // callers.
+            status.real_uid = Some(parse_status_u32_field(value, 0)?);
+            status.effective_uid = Some(parse_status_u32_field(value, 1)?);
         }
     }
     Ok(status)
 }
 
-fn parse_status_u32(value: &[u8]) -> std::io::Result<u32> {
-    let first = value
+fn parse_status_u32_field(value: &[u8], index: usize) -> std::io::Result<u32> {
+    let token = value
         .split(u8::is_ascii_whitespace)
-        .find(|field| !field.is_empty())
+        .filter(|field| !field.is_empty())
+        .nth(index)
         .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidData, "missing numeric value"))?;
-    let first = std::str::from_utf8(first)
+    let token = std::str::from_utf8(token)
         .map_err(|source| std::io::Error::new(ErrorKind::InvalidData, source))?;
-    first
+    token
         .parse::<u32>()
         .map_err(|source| std::io::Error::new(ErrorKind::InvalidData, source))
 }
@@ -2207,10 +2294,7 @@ fn read_cmdline_bounded(path: &Path, max_bytes: usize) -> std::io::Result<(Optio
             std::io::Error::new(ErrorKind::InvalidInput, "cmdline limit is too large")
         })?;
     let mut reader = file.take(read_limit);
-    let capacity = max_bytes.checked_add(1).ok_or_else(|| {
-        std::io::Error::new(ErrorKind::InvalidInput, "cmdline limit is too large")
-    })?;
-    let mut bytes = Vec::with_capacity(capacity);
+    let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
 
     let truncated = bytes.len() > max_bytes;

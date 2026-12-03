@@ -187,8 +187,9 @@ the plain rows turn bold, and protected services such as `postgres` or
 `docker-proxy` show in red.
 
 `sudo kick` still reads your configuration, not root's. On Linux and macOS it
-looks in the home directory of the user who ran sudo, and reads the file only if
-that user owns it. [`docs/configuration.md`](docs/configuration.md#running-under-sudo)
+looks in the home directory of the user who ran sudo without following symlinks,
+and reads the file only if that user owns it (use `--config FILE` for symlinked
+dotfiles). [`docs/configuration.md`](docs/configuration.md#running-under-sudo)
 has the details.
 
 ### What `kill` will and won't target

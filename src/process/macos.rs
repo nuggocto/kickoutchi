@@ -96,11 +96,17 @@ pub(super) fn macos_stop_observation_result(
         }));
     }
     if observed.marker != before.marker {
+        // Without identity-bound signal delivery on macOS, a `Running`
+        // replacement PID does not prove that Kickoutchi's `SIGSTOP` targeted
+        // the replacement rather than the exited original process. Only roll
+        // back with marker-guarded `SIGCONT` when the replacement is actually
+        // observed stopped, avoiding an unsolicited `SIGCONT` to an unrelated
+        // running process.
+        let stopped = observed.status == UnixProcessStatus::Stopped;
         return Some(Err(StopFailure {
             outcome: TerminationOutcome::TargetChanged,
-            cleanup_required: observed.status == UnixProcessStatus::Stopped,
-            rollback_start_time_marker: (observed.status == UnixProcessStatus::Stopped)
-                .then_some(observed.marker),
+            cleanup_required: stopped,
+            rollback_start_time_marker: stopped.then_some(observed.marker),
         }));
     }
     if deadline_expired {

@@ -443,19 +443,23 @@ impl ProcessSnapshot {
                 // Only the latest relation can be reported as unverified. A
                 // parent seen solely in the first snapshot may already be stale.
                 let parent_name_budget = metadata_budget.saturating_sub(retained_bytes);
-                let (parent_pid, parent_process_name) = parent_pid
-                    .and_then(|parent_pid| {
-                        query_verified_parent(
-                            api,
-                            parent_pid,
-                            before,
-                            parent_name_budget,
-                            retained_chunk_handles,
-                            &mut parent_names,
-                        )
-                        .map(|parent| (Some(parent_pid), Some(parent)))
-                    })
-                    .unwrap_or((None, None));
+                let (parent_pid, parent_process_name, unverified_parent_pid) = match parent_pid {
+                    Some(candidate_parent_pid) => match query_verified_parent(
+                        api,
+                        candidate_parent_pid,
+                        before,
+                        parent_name_budget,
+                        retained_chunk_handles,
+                        &mut parent_names,
+                    ) {
+                        ParentQueryResult::Verified(parent) => {
+                            (Some(candidate_parent_pid), Some(parent), None)
+                        }
+                        ParentQueryResult::ProvablyNotParent => (None, None, None),
+                        ParentQueryResult::Unverified => (None, None, recorded_parent_pid),
+                    },
+                    None => (None, None, recorded_parent_pid),
+                };
                 budget_omitted |= parent_process_name
                     .as_ref()
                     .is_some_and(|parent| parent.name_budget_exceeded);
@@ -464,7 +468,7 @@ impl ProcessSnapshot {
                     executable_path: path.take(),
                     command_line: None,
                     parent_pid,
-                    unverified_parent_pid: recorded_parent_pid.filter(|_| parent_pid.is_none()),
+                    unverified_parent_pid,
                     parent_process_name: parent_process_name.and_then(|parent| parent.name),
                     start_time_marker: Some(before),
                     identity_reason: None,
@@ -707,6 +711,17 @@ struct VerifiedParent {
     name_budget_exceeded: bool,
 }
 
+enum ParentQueryResult {
+    Verified(VerifiedParent),
+    /// The recorded parent PID either exited or was recycled to a younger
+    /// process (`parent_start > child_start`), so it is provably not the
+    /// parent and must not be marked as an unverified parent edge.
+    ProvablyNotParent,
+    /// Parent existence or creation order could not be established safely
+    /// (same creation tick, permission denied, or identity raced).
+    Unverified,
+}
+
 fn query_verified_parent<Api: ProcessApi>(
     api: &mut Api,
     parent_pid: u32,
@@ -714,25 +729,42 @@ fn query_verified_parent<Api: ProcessApi>(
     max_bytes: usize,
     retained_chunk_handles: usize,
     names: &mut HashMap<ProcessIdentity, VerifiedParent>,
-) -> Option<VerifiedParent> {
-    let marker = api.marker_for_pid(parent_pid)?;
-    if marker >= child_marker {
-        return None;
+) -> ParentQueryResult {
+    let Some(marker) = api.marker_for_pid(parent_pid) else {
+        return match api.open_process(parent_pid) {
+            Err(ProcessOpenError::Disappeared) => ParentQueryResult::ProvablyNotParent,
+            _ => ParentQueryResult::Unverified,
+        };
+    };
+    match marker.cmp(&child_marker) {
+        std::cmp::Ordering::Greater => return ParentQueryResult::ProvablyNotParent,
+        std::cmp::Ordering::Equal => return ParentQueryResult::Unverified,
+        std::cmp::Ordering::Less => {}
     }
     let identity = ProcessIdentity {
         pid: parent_pid,
         start_marker: marker,
     };
     if let Some(name) = names.get(&identity) {
-        return Some(verified_parent_for_budget(name, max_bytes));
+        return ParentQueryResult::Verified(verified_parent_for_budget(name, max_bytes));
     }
-    let handle = api.open_process(parent_pid).ok()?;
+    let handle = match api.open_process(parent_pid) {
+        Ok(handle) => handle,
+        Err(ProcessOpenError::Disappeared) => return ParentQueryResult::ProvablyNotParent,
+        Err(_) => return ParentQueryResult::Unverified,
+    };
     debug_assert!(retained_chunk_handles < RETAINED_PROCESS_HANDLES_MAX);
     #[cfg(test)]
     api.observe_retained_handle_count(retained_chunk_handles + 1);
-    let before = api.marker_from_handle(&handle)?;
+    let Some(before) = api.marker_from_handle(&handle) else {
+        return ParentQueryResult::Unverified;
+    };
     if before != marker {
-        return None;
+        return if before > child_marker {
+            ParentQueryResult::ProvablyNotParent
+        } else {
+            ParentQueryResult::Unverified
+        };
     }
     let name_budget = max_bytes.min(PROCESS_NAME_MAX_BYTES);
     let name = (name_budget != 0)
@@ -741,16 +773,22 @@ fn query_verified_parent<Api: ProcessApi>(
     let name_budget_exceeded = name.is_none()
         && name_budget < PROCESS_NAME_MAX_BYTES
         && api.name_exceeds_budget(parent_pid, name_budget);
-    let after = api.marker_from_handle(&handle)?;
-    let current = api.marker_for_pid(parent_pid)?;
-    (before == after && after == current).then(|| {
+    let Some(after) = api.marker_from_handle(&handle) else {
+        return ParentQueryResult::Unverified;
+    };
+    let Some(current) = api.marker_for_pid(parent_pid) else {
+        return ParentQueryResult::Unverified;
+    };
+    if before == after && after == current {
         let parent = VerifiedParent {
             name,
             name_budget_exceeded,
         };
         names.insert(identity, parent.clone());
-        parent
-    })
+        ParentQueryResult::Verified(parent)
+    } else {
+        ParentQueryResult::Unverified
+    }
 }
 
 fn verified_parent_for_budget(parent: &VerifiedParent, max_bytes: usize) -> VerifiedParent {
@@ -769,31 +807,41 @@ fn verified_parent_for_budget(parent: &VerifiedParent, max_bytes: usize) -> Veri
 }
 
 fn query_process_path(handle: &OwnedHandle, max_bytes: usize) -> Option<PathBuf> {
-    let code_units = process_path_buffer_code_units(max_bytes);
-    if code_units == 0 {
+    let max_code_units = process_path_buffer_code_units(max_bytes);
+    if max_code_units == 0 {
         return None;
     }
-    let mut buffer = vec![0u16; code_units];
-    let mut length = u32::try_from(buffer.len()).ok()?;
-    let result = unsafe {
-        // SAFETY: buffer owns `length` writable UTF-16 code units and the API
-        // writes the resulting count through a valid pointer.
-        QueryFullProcessImageNameW(
-            handle.as_raw_handle(),
-            PROCESS_NAME_WIN32,
-            buffer.as_mut_ptr(),
-            &raw mut length,
-        )
-    };
-    if result == 0 {
+    let mut capacity = 260usize.min(max_code_units);
+    loop {
+        let mut buffer = vec![0u16; capacity];
+        let mut length = u32::try_from(buffer.len()).ok()?;
+        let result = unsafe {
+            // SAFETY: buffer owns `length` writable UTF-16 code units and the API
+            // writes the resulting count through a valid pointer.
+            QueryFullProcessImageNameW(
+                handle.as_raw_handle(),
+                PROCESS_NAME_WIN32,
+                buffer.as_mut_ptr(),
+                &raw mut length,
+            )
+        };
+        if result != 0 {
+            let length = usize::try_from(length).ok()?;
+            return decode_utf16_bounded(
+                buffer.get(..length)?,
+                max_bytes.min(EXECUTABLE_PATH_MAX_BYTES),
+            )
+            .map(PathBuf::from);
+        }
+        let error = std::io::Error::last_os_error();
+        if windows_io_error_code(&error) == Some(ERROR_INSUFFICIENT_BUFFER)
+            && capacity < max_code_units
+        {
+            capacity = capacity.saturating_mul(2).min(max_code_units);
+            continue;
+        }
         return None;
     }
-    let length = usize::try_from(length).ok()?;
-    decode_utf16_bounded(
-        buffer.get(..length)?,
-        max_bytes.min(EXECUTABLE_PATH_MAX_BYTES),
-    )
-    .map(PathBuf::from)
 }
 
 /// File name of an open process's executable image.
@@ -884,7 +932,11 @@ fn query_process_command_line_with(
     mut query: impl FnMut(*mut c_void, u32, *mut u32) -> i32,
 ) -> Option<String> {
     let final_max = max_bytes.min(PROCESS_COMMAND_LINE_MAX_BYTES);
-    let native_max = size_of::<UNICODE_STRING>().checked_add(final_max.checked_mul(2)?)?;
+    // Include the trailing UTF-16 NUL terminator that
+    // `ProcessCommandLineInformation` accounts for in `required_bytes`.
+    let native_max = size_of::<UNICODE_STRING>()
+        .checked_add(final_max.checked_mul(2)?)?
+        .checked_add(size_of::<u16>())?;
     let mut required_bytes = 0u32;
     let probe_status = query(std::ptr::null_mut(), 0, &raw mut required_bytes);
     if probe_status >= 0 || !is_resize_status(probe_status) {
@@ -934,12 +986,13 @@ fn decode_command_line_buffer(
     returned_bytes: usize,
     final_max: usize,
 ) -> Option<String> {
-    if returned_bytes < size_of::<UNICODE_STRING>() {
+    let buffer_bytes = std::mem::size_of_val(buffer);
+    if returned_bytes < size_of::<UNICODE_STRING>() || returned_bytes > buffer_bytes {
         return None;
     }
     let unicode = unsafe {
-        // SAFETY: u64 storage satisfies UNICODE_STRING alignment, and the caller
-        // established that the initialized prefix contains the complete header.
+        // SAFETY: u64 storage satisfies UNICODE_STRING alignment, and we just
+        // verified that `buffer` contains the complete header within `returned_bytes`.
         &*buffer.as_ptr().cast::<UNICODE_STRING>()
     };
     let byte_length = usize::from(unicode.Length);
@@ -953,9 +1006,11 @@ fn decode_command_line_buffer(
         return None;
     }
     let code_units = unsafe {
-        // SAFETY: the returned pointer lies in the aligned u16 buffer, and both
-        // offset and byte length were validated as even and in bounds.
-        std::slice::from_raw_parts(unicode.Buffer, byte_length / 2)
+        // SAFETY: `start` is aligned to `u16`, `end <= returned_bytes <= buffer_bytes`,
+        // `buffer` is `&[u64]` (align >= align_of::<u16>()), and deriving the pointer
+        // from `buffer.as_ptr()` preserves provenance without an alignment-increasing cast.
+        let ptr = buffer.as_ptr().cast::<u16>().add(start / size_of::<u16>());
+        std::slice::from_raw_parts(ptr, byte_length / 2)
     };
     decode_utf16_bounded(code_units, final_max)
 }
@@ -1231,11 +1286,6 @@ fn tree_process_infos_from_snapshot_with(
         .keys()
         .map(|pid| (*pid, marker_for_pid(*pid)))
         .collect::<HashMap<_, _>>();
-    let names = processes
-        .processes
-        .iter()
-        .filter_map(|(pid, metadata)| Some((*pid, metadata.process_name.clone()?)))
-        .collect::<HashMap<_, _>>();
 
     let mut rows = processes
         .processes
@@ -1246,9 +1296,12 @@ fn tree_process_infos_from_snapshot_with(
                 pid: *pid,
                 parent_pid: parent_edge.verified,
                 unverified_parent_pid: metadata.unverified_parent_pid.or(parent_edge.unverified),
-                parent_process_name: parent_edge
-                    .verified
-                    .and_then(|parent_pid| names.get(&parent_pid).cloned()),
+                parent_process_name: parent_edge.verified.and_then(|parent_pid| {
+                    processes
+                        .processes
+                        .get(&parent_pid)
+                        .and_then(|parent| parent.process_name.clone())
+                }),
                 process_name: metadata.process_name.clone(),
                 executable_name: None,
                 start_time_marker: markers.get(pid).copied().flatten(),

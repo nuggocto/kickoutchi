@@ -2063,3 +2063,118 @@ fn clock_errors_are_operational_and_reverse_intervals_are_rejected() {
         Err(ObservationError::ClockUnavailable)
     );
 }
+
+#[test]
+fn duplicate_unverified_owner_gaps_do_not_exhaust_budget_or_inflate_omitted_count() {
+    let row = socket(80);
+    // 5 sockets on the same endpoint owned by the same unreadable PID, with a
+    // gap limit of 2: deduplication before budgeting keeps 1 distinct gap and
+    // leaves room for other gaps with zero omitted count.
+    let rows = vec![row; 5];
+    let owners: &[&[u32]] = &[&[42], &[42], &[42], &[42], &[42]];
+    let steps = vec![
+        Step::Clock(1),
+        Step::Pass(native_pass(rows.clone(), owners)),
+        Step::Process(
+            42,
+            MetadataProfile::IdentityOnly,
+            ProcessRead::Unverified(UnverifiedOwnerReason::PermissionDenied),
+        ),
+        Step::Pass(native_pass(rows, owners)),
+        Step::Process(
+            42,
+            MetadataProfile::Display,
+            ProcessRead::Unverified(UnverifiedOwnerReason::PermissionDenied),
+        ),
+        Step::Clock(2),
+    ];
+    let mut source = FakeSource::new(steps);
+    let mut test_limits = limits(8);
+    test_limits.evidence_gaps = 2;
+
+    let snapshot =
+        collect_consistent_with_limits(&mut source, scope(), MetadataProfile::Display, test_limits)
+            .expect("deduplicated in-pass gaps must fit within the cap");
+
+    assert_eq!(snapshot.evidence_gaps.len(), 1);
+    assert_eq!(snapshot.omitted_evidence_gap_count, 0);
+}
+
+#[test]
+fn duplicate_omitted_gaps_after_cap_is_full_count_only_once() {
+    // Fill a 1-slot cap with port 80 (PID 41), then emit 4 identical gaps for
+    // port 81 (PID 42) after the cap is full: omitted count must be 1, not 4.
+    let rows = vec![socket(80), socket(81), socket(81), socket(81), socket(81)];
+    let owners: &[&[u32]] = &[&[41], &[42], &[42], &[42], &[42]];
+    let steps = vec![
+        Step::Clock(1),
+        Step::Pass(native_pass(rows.clone(), owners)),
+        Step::Process(
+            41,
+            MetadataProfile::IdentityOnly,
+            ProcessRead::Unverified(UnverifiedOwnerReason::PermissionDenied),
+        ),
+        Step::Process(
+            42,
+            MetadataProfile::IdentityOnly,
+            ProcessRead::Unverified(UnverifiedOwnerReason::PermissionDenied),
+        ),
+        Step::Pass(native_pass(rows, owners)),
+        Step::Process(
+            41,
+            MetadataProfile::Display,
+            ProcessRead::Unverified(UnverifiedOwnerReason::PermissionDenied),
+        ),
+        Step::Process(
+            42,
+            MetadataProfile::Display,
+            ProcessRead::Unverified(UnverifiedOwnerReason::PermissionDenied),
+        ),
+        Step::Clock(2),
+    ];
+    let mut source = FakeSource::new(steps);
+    let mut test_limits = limits(8);
+    test_limits.evidence_gaps = 1;
+
+    let snapshot =
+        collect_consistent_with_limits(&mut source, scope(), MetadataProfile::Display, test_limits)
+            .expect("full-cap duplicate omitted gaps must remain representable");
+
+    assert_eq!(snapshot.evidence_gaps.len(), 1);
+    assert_eq!(
+        snapshot.omitted_evidence_gap_count, 1,
+        "repeated identical gaps arriving after the cap is full must count as one omission"
+    );
+}
+
+#[test]
+fn native_raced_owner_triggers_retry_and_marks_snapshot_raced() {
+    let row = socket(80);
+    let mut steps = Vec::new();
+    for attempt in 0..CONSISTENCY_ATTEMPTS_MAX {
+        let base = u64::try_from(attempt * 2 + 1).expect("small attempt index");
+        steps.push(Step::Clock(base));
+        steps.push(Step::Pass(native_pass(vec![row.clone()], &[&[42]])));
+        steps.push(Step::Process(
+            42,
+            MetadataProfile::IdentityOnly,
+            ProcessRead::Unverified(UnverifiedOwnerReason::Raced),
+        ));
+        steps.push(Step::Pass(native_pass(vec![row.clone()], &[&[42]])));
+        steps.push(Step::Process(
+            42,
+            MetadataProfile::Display,
+            ProcessRead::Unverified(UnverifiedOwnerReason::Raced),
+        ));
+        steps.push(Step::Clock(base + 1));
+    }
+    let mut source = FakeSource::new(steps);
+
+    let snapshot =
+        collect_consistent_with_limits(&mut source, scope(), MetadataProfile::Display, limits(8))
+            .expect("exhausted race retries still return a raced snapshot");
+
+    assert_eq!(snapshot.completeness, SnapshotCompleteness::Raced);
+    assert_eq!(snapshot.owner_completeness, OwnerCompleteness::Raced);
+    assert!(!snapshot.socket_set_diff_safe());
+}

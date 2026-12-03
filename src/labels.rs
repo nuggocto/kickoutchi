@@ -58,12 +58,8 @@ impl LabelRegistry {
             });
         }
 
-        let mut registry = Self {
-            exact: HashMap::with_capacity(inputs.len()),
-            wildcard: HashMap::with_capacity(inputs.len()),
-        };
-        let mut exact_indexes = HashMap::with_capacity(inputs.len());
-        let mut wildcard_indexes = HashMap::with_capacity(inputs.len());
+        let mut exact: HashMap<EndpointIdentity, (usize, Arc<str>)> = HashMap::new();
+        let mut wildcard: HashMap<(Protocol, u16), (usize, Arc<str>)> = HashMap::new();
         for (index, input) in inputs.into_iter().enumerate() {
             let LabelInput {
                 protocol,
@@ -85,22 +81,29 @@ impl LabelRegistry {
                     ));
                 }
                 let key = (protocol, port);
-                if let Some(&first_index) = wildcard_indexes.get(&key) {
+                if let Some(&(first_index, _)) = wildcard.get(&key) {
                     return Err(LabelError::DuplicateSelector { index, first_index });
                 }
-                wildcard_indexes.insert(key, index);
-                registry.wildcard.insert(key, Arc::from(label));
+                wildcard.insert(key, (index, Arc::from(label)));
                 continue;
             }
 
             let endpoint = parse_exact_endpoint(index, protocol, &address, scope_id, port)?;
-            if let Some(&first_index) = exact_indexes.get(&endpoint) {
+            if let Some(&(first_index, _)) = exact.get(&endpoint) {
                 return Err(LabelError::DuplicateSelector { index, first_index });
             }
-            exact_indexes.insert(endpoint.clone(), index);
-            registry.exact.insert(endpoint, Arc::from(label));
+            exact.insert(endpoint, (index, Arc::from(label)));
         }
-        Ok(registry)
+        Ok(Self {
+            exact: exact
+                .into_iter()
+                .map(|(key, (_, label))| (key, label))
+                .collect(),
+            wildcard: wildcard
+                .into_iter()
+                .map(|(key, (_, label))| (key, label))
+                .collect(),
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {

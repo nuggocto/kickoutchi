@@ -31,7 +31,7 @@ use crossterm::terminal::{
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -553,7 +553,11 @@ fn report_abandoned_worker_failure(failure: &WorkerFailure) {
     let _session = TUI_SESSION_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = writeln!(io::stderr().lock(), "{failure}");
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{}",
+        crate::display::sanitize_multiline(&failure.to_string()),
+    );
 }
 
 /// Enter the TUI and run the event loop until the user quits.
@@ -876,9 +880,18 @@ fn draw(frame: &mut Frame, app: &mut App, theme: Theme, details_text: &mut detai
     let modal_area = centered_rect(76, 76, area);
     match app.modal() {
         ModalKind::None => {}
-        ModalKind::Details => details::render_modal(frame, modal_area, app, theme, details_text),
-        ModalKind::Help => help::render(frame, centered_rect(90, 90, area), app, theme),
-        ModalKind::Messages => messages::render(frame, centered_rect(90, 90, area), app, theme),
+        ModalKind::Details => {
+            let clamped = details::render_modal(frame, modal_area, app, theme, details_text);
+            app.clamp_modal_scroll(clamped);
+        }
+        ModalKind::Help => {
+            let clamped = help::render(frame, centered_rect(90, 90, area), app, theme);
+            app.clamp_modal_scroll(clamped);
+        }
+        ModalKind::Messages => {
+            let clamped = messages::render(frame, centered_rect(90, 90, area), app, theme);
+            app.clamp_modal_scroll(clamped);
+        }
         ModalKind::ConfirmKill => {
             if !confirm::render(frame, centered_rect(90, 90, area), app, theme) {
                 app.cancel_confirmation_for_layout();
@@ -1079,60 +1092,143 @@ fn field<'a>(label: &'static str, value: impl Into<Cow<'a, str>>, theme: Theme) 
     ])
 }
 
+struct ScrollableModal<'a> {
+    title: &'static str,
+    lines: Vec<Line<'a>>,
+    warning: Option<Line<'a>>,
+    footer: Line<'a>,
+}
+
+/// Render a bordered scrollable modal with optional fixed warning line and
+/// footer, returning the clamped scroll offset so `App::modal_scroll` never
+/// stays stuck past the bottom after `End` or repeated `Down` presses.
+fn render_scrollable_modal(
+    frame: &mut Frame,
+    area: Rect,
+    modal: ScrollableModal<'_>,
+    requested_scroll: u16,
+    theme: Theme,
+) -> u16 {
+    let ScrollableModal {
+        title,
+        lines,
+        warning,
+        footer,
+    } = modal;
+    let block = Block::bordered().title(title).title_style(theme.title());
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+
+    let warning_rows = warning
+        .as_ref()
+        .map_or(0, |line| wrapped_rows_line(line, usize::from(inner.width)));
+    let (body_area, warning_area, footer_area) = if warning.is_some() {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(u16::try_from(warning_rows).unwrap_or(u16::MAX)),
+                Constraint::Length(1),
+            ])
+            .split(inner);
+        (chunks[0], Some(chunks[1]), chunks[2])
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner);
+        (chunks[0], None, chunks[1])
+    };
+    let total_rows = rendered_rows(&lines, usize::from(body_area.width));
+    let max_scroll = total_rows.saturating_sub(usize::from(body_area.height));
+    let clamped = u16::try_from(usize::from(requested_scroll).min(max_scroll)).unwrap_or(u16::MAX);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((clamped, 0))
+            .wrap(Wrap { trim: false }),
+        body_area,
+    );
+    if let (Some(warning), Some(warning_area)) = (warning, warning_area) {
+        frame.render_widget(
+            Paragraph::new(warning).wrap(Wrap { trim: false }),
+            warning_area,
+        );
+    }
+    frame.render_widget(Paragraph::new(footer), footer_area);
+    clamped
+}
+
 /// Conservative terminal-row budget for ratatui word wrapping. Unicode
 /// whitespace is charged explicitly, wide characters use terminal columns,
 /// and long words are hard-wrapped.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wrapped_rows(text: &str, content_cols: usize) -> usize {
-    let cols = content_cols.max(1);
-    text.split('\n')
-        .map(|logical| {
-            let mut rows = 1usize;
-            let mut used = 0usize;
-            let mut chars = logical.chars().peekable();
-            while let Some(ch) = chars.next() {
-                if ch.is_whitespace() {
-                    let width = ch.width().unwrap_or(0);
-                    if width > 0 && used + width > cols {
-                        rows += 1;
-                        used = 0;
-                    }
-                    used = used.saturating_add(width).min(cols);
-                    continue;
-                }
+    wrapped_rows_chunks(std::iter::once(text), content_cols)
+}
 
-                let mut word_width = ch.width().unwrap_or(0);
-                while chars.peek().is_some_and(|next| !next.is_whitespace()) {
-                    word_width = word_width.saturating_add(
-                        chars.next().and_then(UnicodeWidthChar::width).unwrap_or(0),
-                    );
-                }
-                if word_width <= cols {
-                    if used > 0 && used + word_width > cols {
-                        rows += 1;
-                        used = 0;
-                    }
-                    used += word_width;
-                } else {
-                    if used > 0 {
-                        rows += 1;
-                    }
-                    rows += word_width.div_ceil(cols).saturating_sub(1);
-                    used = word_width % cols;
-                    if used == 0 {
-                        used = cols;
-                    }
-                }
+fn wrapped_rows_line(line: &Line<'_>, content_cols: usize) -> usize {
+    wrapped_rows_chunks(
+        line.spans.iter().map(|span| span.content.as_ref()),
+        content_cols,
+    )
+}
+
+fn wrapped_rows_chunks<'a>(chunks: impl Iterator<Item = &'a str>, content_cols: usize) -> usize {
+    let cols = content_cols.max(1);
+    let mut total_rows = 0usize;
+    let mut rows = 1usize;
+    let mut used = 0usize;
+    let mut chars = chunks.flat_map(str::chars).peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\n' {
+            total_rows += rows;
+            rows = 1;
+            used = 0;
+            continue;
+        }
+        if ch.is_whitespace() {
+            let width = ch.width().unwrap_or(0);
+            if width > 0 && used + width > cols {
+                rows += 1;
+                used = 0;
             }
-            rows
-        })
-        .sum::<usize>()
-        .max(1)
+            used = used.saturating_add(width).min(cols);
+            continue;
+        }
+
+        let mut word_width = ch.width().unwrap_or(0);
+        while chars
+            .peek()
+            .is_some_and(|next| *next != '\n' && !next.is_whitespace())
+        {
+            word_width = word_width
+                .saturating_add(chars.next().and_then(UnicodeWidthChar::width).unwrap_or(0));
+        }
+        if word_width <= cols {
+            if used > 0 && used + word_width > cols {
+                rows += 1;
+                used = 0;
+            }
+            used += word_width;
+        } else {
+            if used > 0 {
+                rows += 1;
+            }
+            rows += word_width.div_ceil(cols).saturating_sub(1);
+            used = word_width % cols;
+            if used == 0 {
+                used = cols;
+            }
+        }
+    }
+    (total_rows + rows).max(1)
 }
 
 fn rendered_rows(lines: &[Line<'_>], content_cols: usize) -> usize {
     lines
         .iter()
-        .map(|line| wrapped_rows(&line.to_string(), content_cols))
+        .map(|line| wrapped_rows_line(line, content_cols))
         .sum()
 }
 

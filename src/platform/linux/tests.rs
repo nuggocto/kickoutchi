@@ -14,7 +14,7 @@ use super::{
     collect_socket_owners_detailed, collect_socket_records, collect_tree_process_infos,
     decode_cmdline, native_pass_from_records, parse_process_group_id,
     parse_process_start_time_ticks, parse_process_status, parse_socket_inode, parse_socket_line,
-    parse_socket_table, proc_visibility_restricted, read_bounded_text, read_cmdline,
+    parse_socket_table, proc_visibility_restricted, read_bounded_bytes, read_cmdline,
     read_cmdline_bounded, read_fresh_process_evidence, read_link_bounded,
     read_process_metadata_bounded, read_process_status, read_socket_table_bounded,
 };
@@ -240,8 +240,7 @@ fn parses_ipv4_tcp_listen_rows() {
         AddressFamily::Ipv4,
         Some(100),
     )
-    .expect("valid row")
-    .expect("listen row is kept");
+    .expect("valid row");
 
     assert_eq!(record.protocol, Protocol::Tcp);
     assert_eq!(record.local_addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -257,8 +256,7 @@ fn a_malformed_socket_uid_is_dropped_without_failing_the_row() {
     let line = row("0100007F:0BB8", "0A", 12_345).replace(" 1000 0 ", " -1 0 ");
 
     let record = parse_socket_line(&line, Protocol::Tcp, AddressFamily::Ipv4, Some(100))
-        .expect("the row stays valid")
-        .expect("listen row is kept");
+        .expect("the row stays valid");
 
     assert_eq!(record.uid, None);
     assert_eq!(record.inode, 12_345);
@@ -290,8 +288,7 @@ fn retains_and_maps_every_linux_tcp_state_and_unknown_codes() {
             AddressFamily::Ipv4,
             Some(100),
         )
-        .expect("numeric TCP state is valid")
-        .expect("every TCP state is retained");
+        .expect("numeric TCP state is valid");
         assert_eq!(record.state, expected, "native state {native}");
     }
 }
@@ -304,8 +301,7 @@ fn parses_udp_rows_as_bound_sockets() {
         AddressFamily::Ipv4,
         Some(100),
     )
-    .expect("valid row")
-    .expect("udp row is kept");
+    .expect("valid row");
 
     assert_eq!(record.protocol, Protocol::Udp);
     assert_eq!(record.local_addr, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
@@ -349,8 +345,7 @@ fn parses_known_and_unknown_tcp_timers_with_checked_estimates() {
             AddressFamily::Ipv4,
             Some(3),
         )
-        .expect("known timer parses")
-        .expect("TCP row is retained");
+        .expect("known timer parses");
         let timer = record.timer.expect("TCP rows carry timer evidence");
         assert_eq!(timer.kind, expected_kind);
         assert_eq!(timer.native_code, None);
@@ -365,7 +360,6 @@ fn parses_known_and_unknown_tcp_timers_with_checked_estimates() {
         None,
     )
     .expect("bounded unknown timer parses")
-    .expect("TCP row is retained")
     .timer
     .expect("TCP rows carry timer evidence");
     assert_eq!(unknown.kind, TcpTimerKind::Unknown(u32::MAX));
@@ -407,8 +401,7 @@ fn decodes_ipv6_loopback_rows() {
         AddressFamily::Ipv6,
         Some(100),
     )
-    .expect("valid row")
-    .expect("listen row is kept");
+    .expect("valid row");
 
     assert_eq!(record.local_addr, IpAddr::V6(Ipv6Addr::LOCALHOST));
     assert_eq!(record.local_port, 8080);
@@ -422,8 +415,7 @@ fn normalizes_ipv4_mapped_ipv6_rows() {
         AddressFamily::Ipv6,
         Some(100),
     )
-    .expect("valid row")
-    .expect("listen row is kept");
+    .expect("valid row");
 
     assert_eq!(record.local_addr, IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_eq!(record.local_port, 3000);
@@ -610,15 +602,15 @@ fn socket_table_reader_preserves_malformed_and_oversized_categories() {
 }
 
 #[test]
-fn bounded_text_reader_rejects_oversized_proc_files() {
+fn bounded_bytes_reader_rejects_oversized_proc_files() {
     let proc_root = temp_proc_root("bounded-text");
     let path = proc_root.join("net").join("huge");
     fs::write(&path, "abcd").expect("test file must be written");
 
-    let text = read_bounded_text(&path, 4).expect("file at the cap is accepted");
-    assert_eq!(text, "abcd");
+    let bytes = read_bounded_bytes(&path, 4).expect("file at the cap is accepted");
+    assert_eq!(bytes, b"abcd");
 
-    let error = read_bounded_text(&path, 3).expect_err("over-cap file must fail closed");
+    let error = read_bounded_bytes(&path, 3).expect_err("over-cap file must fail closed");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     fs::remove_dir_all(proc_root).expect("test proc root must clean up");
 }
@@ -793,7 +785,8 @@ fn process_status_accepts_non_utf8_name_and_reads_numeric_fields() {
             .expect("non-UTF-8 Name must not reject numeric status fields");
 
     assert_eq!(status.parent_pid, Some(42));
-    assert_eq!(status.owner_uid, Some(1000));
+    assert_eq!(status.real_uid, Some(1000));
+    assert_eq!(status.effective_uid, Some(1001));
 }
 
 #[test]
@@ -808,12 +801,24 @@ fn saved_proc_parser_corpus_remains_bounded_and_panic_free() {
 }
 
 #[test]
-fn process_status_reads_parent_and_owner_uid() {
-    let status = parse_process_status(b"Name:\tnode\nPPid:\t42\nUid:\t1000\t1001\t1002\t1003\n")
+fn process_status_reads_parent_and_mixed_credential_owner_uids() {
+    let status = parse_process_status(b"Name:\tnode\nPPid:\t42\nUid:\t1000\t0\t0\t0\n")
         .expect("valid status text must parse");
 
     assert_eq!(status.parent_pid, Some(42));
-    assert_eq!(status.owner_uid, Some(1000));
+    assert_eq!(status.real_uid, Some(1000));
+    assert_eq!(status.effective_uid, Some(0));
+    // Root caller sees the non-root real UID (preserving `--yes` owner-mismatch gate).
+    assert_eq!(status.owner_uid_for_caller(0), Some(1000));
+    // Non-root real-UID caller sees the root effective UID (also warning).
+    assert_eq!(status.owner_uid_for_caller(1000), Some(0));
+    // Unrelated caller sees the effective UID.
+    assert_eq!(status.owner_uid_for_caller(2000), Some(0));
+
+    let uniform = parse_process_status(b"Name:\tnode\nPPid:\t42\nUid:\t1000\t1000\t1000\t1000\n")
+        .expect("uniform status text must parse");
+    assert_eq!(uniform.owner_uid_for_caller(1000), Some(1000));
+    assert_eq!(uniform.owner_uid_for_caller(0), Some(1000));
 }
 
 #[test]
@@ -2492,4 +2497,67 @@ fn deleted_executable_reports_only_a_running_file_that_was_removed() {
         super::deleted_executable(identity(std::process::id())),
         None
     );
+}
+
+#[test]
+fn unrelated_empty_comm_and_non_utf8_mount_do_not_abort_tree_collection() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after epoch")
+        .as_nanos();
+    let proc_root = std::env::temp_dir().join(format!(
+        "kickoutchi-linux-tree-robust-{}-{unique}",
+        std::process::id(),
+    ));
+    let mut mounts = Vec::new();
+    mounts.extend_from_slice(b"tmpfs /mnt/bad-\xff-path tmpfs rw 0 0\n");
+    mounts.extend_from_slice(b"proc ");
+    mounts.extend_from_slice(proc_root.as_os_str().as_bytes());
+    mounts.extend_from_slice(b" proc rw,nosuid,nodev,noexec,relatime 0 0\n");
+    std::fs::create_dir_all(proc_root.join("100")).expect("create pid 100");
+    std::fs::create_dir_all(proc_root.join("200")).expect("create pid 200");
+    std::fs::write(proc_root.join("mounts"), &mounts).expect("write mounts");
+
+    std::fs::write(
+        proc_root.join("100/status"),
+        "PPid:\t1\nUid:\t1000\t1000\t1000\t1000\n",
+    )
+    .expect("write 100 status");
+    std::fs::write(proc_root.join("100/comm"), "node\n").expect("write 100 comm");
+    std::fs::write(
+        proc_root.join("100/stat"),
+        "100 (node) S 1 100 100 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 55\n",
+    )
+    .expect("write 100 stat");
+
+    // Unrelated PID 200 has empty comm (possible via prctl(PR_SET_NAME, "")).
+    std::fs::write(
+        proc_root.join("200/status"),
+        "PPid:\t1\nUid:\t1000\t1000\t1000\t1000\n",
+    )
+    .expect("write 200 status");
+    std::fs::write(proc_root.join("200/comm"), "\n").expect("write 200 comm");
+    std::fs::write(
+        proc_root.join("200/stat"),
+        "200 () S 1 200 200 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 66\n",
+    )
+    .expect("write 200 stat");
+
+    let infos = super::collect_tree_process_infos(&proc_root)
+        .expect("non-UTF-8 mount and unrelated empty comm must not fail tree collection");
+    let _ = std::fs::remove_dir_all(&proc_root);
+
+    let pid_100 = infos
+        .iter()
+        .find(|info| info.pid == 100)
+        .expect("pid 100 present");
+    let pid_200 = infos
+        .iter()
+        .find(|info| info.pid == 200)
+        .expect("pid 200 present");
+    assert_eq!(pid_100.process_name.as_deref(), Some("node"));
+    assert_eq!(pid_100.parent_pid, Some(1));
+    assert_eq!(pid_200.process_name, None);
 }

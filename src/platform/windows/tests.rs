@@ -1849,3 +1849,25 @@ fn image_file_name_reader_grows_for_long_paths_and_bounds_reported_lengths() {
         "growth stops at the long-path maximum"
     );
 }
+
+#[test]
+fn recycled_parent_pid_is_provably_not_parent_and_not_marked_unverified() {
+    // PID 6000 (started at 110) retains exited parent PID 5000, which Windows
+    // later recycled to a younger process (started at 200). PID 5000 is
+    // provably not PID 6000's parent and must not be marked unverified/partial.
+    let mut api = FakeProcessApi::stable(HashMap::from([(5000, None), (6000, Some(5000))]));
+    api.markers.insert(5000, 200);
+    api.markers.insert(6000, 110);
+
+    let snapshot = ProcessSnapshot::collect_with(
+        &mut api,
+        MetadataProfile::Display,
+        ProcessSelection::All,
+        super::OPTIONAL_METADATA_MAX_BYTES,
+    )
+    .expect("snapshot collects");
+    let orphan = snapshot.processes.get(&6000).expect("orphan is present");
+    assert_eq!(orphan.parent_pid, None);
+    assert_eq!(orphan.unverified_parent_pid, None);
+    assert!(!orphan.partial);
+}

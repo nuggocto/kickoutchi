@@ -1698,3 +1698,61 @@ fn failed_refresh_start_preserves_rows_and_allows_a_later_refresh() {
     assert_eq!(app.rows().len(), 0);
     assert!(app.latest_error().is_none());
 }
+
+#[test]
+fn in_flight_refresh_does_not_drop_context_warnings_on_open_kill_confirmation() {
+    let mut app = app_with_rows(vec![entry(3000, Some("node"))]);
+    let (refresh_tx, refresh_rx) = mpsc::channel();
+    app.refresh_with(|| Ok(refresh_rx));
+
+    // Open confirmation while refresh is in flight; context loads asynchronously.
+    let (context_tx, context_rx) = mpsc::channel();
+    app.apply_action(Action::RequestTerminate);
+    assert_eq!(app.modal(), ModalKind::ConfirmKill);
+    // Replace the spawned production context worker with a controlled channel.
+    let key = RowKey::from(app.selected_row().expect("selected row exists"));
+    app.context_worker = Some(ContextWorker {
+        key,
+        receiver: context_rx,
+        stale: false,
+    });
+
+    // The earlier refresh completes while ConfirmKill is open: it must be
+    // discarded as stale rather than invalidating the active context load.
+    refresh_tx
+        .send(Ok(Ok(crate::observation::snapshot_from_test_rows(vec![
+            entry(3000, Some("node")),
+        ]))))
+        .expect("refresh receiver is installed");
+    app.poll_refresh();
+    assert!(
+        app.context_worker.as_ref().is_some_and(|w| !w.stale),
+        "stale refresh must not invalidate the confirmation's context worker"
+    );
+
+    context_tx
+        .send(Ok(ProcessContext {
+            owner_uid: Some(0),
+            process_start_time_marker: app
+                .kill_confirmation()
+                .expect("confirmation stays open")
+                .target
+                .process_start_time_marker,
+            children: crate::model::ChildProcessSnapshot {
+                children: vec![crate::model::ChildProcess {
+                    pid: 99_999,
+                    process_name: Some("worker".to_owned()),
+                }],
+                truncated: false,
+            },
+        }))
+        .expect("context receiver is installed");
+    app.poll_process_context();
+
+    let target = &app
+        .kill_confirmation()
+        .expect("confirmation remains open")
+        .target;
+    assert_eq!(target.owner_uid, Some(0));
+    assert_eq!(target.child_count, 1);
+}

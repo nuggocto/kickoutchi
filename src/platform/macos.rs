@@ -1088,8 +1088,8 @@ fn collect_scoped_group_process_infos(
     for pid in pids {
         match read_process_bsdinfo(pid) {
             Ok(info) => {
-                let mut row = tree_process_info_from_readable_bsd(pid, &info)?;
-                if pid == root_pid || row.process_group == Some(pgid) {
+                if pid == root_pid || nonzero_pid(info.pbi_pgid) == Some(pgid) {
+                    let mut row = tree_process_info_from_readable_bsd(pid, &info)?;
                     row.executable_name = read_executable_name(pid);
                     infos.push(row);
                 }
@@ -1207,7 +1207,16 @@ where
     }
 
     let count = usize::try_from(count).expect("non-negative child PID count must fit usize");
-    raw_pids.truncate(count.min(raw_pids.len()));
+    if count >= raw_pids.len() {
+        return Err(platform_error(
+            "proc_listchildpids",
+            format!(
+                "child process list exceeded {} entries",
+                raw_pids.len().saturating_sub(1)
+            ),
+        ));
+    }
+    raw_pids.truncate(count);
     let mut pids = std::mem::take(raw_pids)
         .into_iter()
         .filter_map(valid_pid)
@@ -1454,12 +1463,32 @@ fn apply_command_line_read(
 }
 
 fn collect_child_processes(parent_pid: u32) -> ChildProcessSnapshot {
-    let Ok(pids) = process_ids() else {
+    let capacity = MAX_CHILD_PROCESSES + 1;
+    let Ok(parent) = pid_to_c_int(parent_pid) else {
         return ChildProcessSnapshot::default();
     };
+    let Ok(buffer_bytes) = checked_buffer_len::<libc::pid_t>(capacity, "proc_listchildpids") else {
+        return ChildProcessSnapshot::default();
+    };
+    let mut raw_pids = vec![0 as libc::pid_t; capacity];
+    let Ok(count) = call_count_api(|| unsafe {
+        // SAFETY: `raw_pids` owns `buffer_bytes` writable bytes and
+        // `proc_listchildpids` writes at most that many bytes without retaining
+        // the pointer.
+        libc::proc_listchildpids(parent, raw_pids.as_mut_ptr().cast::<c_void>(), buffer_bytes)
+    }) else {
+        return ChildProcessSnapshot::default();
+    };
+    let Ok(count) = usize::try_from(count) else {
+        return ChildProcessSnapshot::default();
+    };
+    let mut truncated = count > MAX_CHILD_PROCESSES;
+    raw_pids.truncate(count.min(raw_pids.len()));
+    let mut pids: Vec<u32> = raw_pids.into_iter().filter_map(valid_pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
 
     let mut children = Vec::new();
-    let mut truncated = false;
     for pid in pids {
         if pid == parent_pid {
             continue;
@@ -1997,24 +2026,26 @@ fn read_process_name_budgeted(pid: u32, max_bytes: usize) -> std::io::Result<Par
 
 fn read_executable_path_bounded(pid: u32, max_bytes: usize) -> std::io::Result<Option<PathBuf>> {
     let pid = pid_to_c_int(pid)?;
-    let buffer_len = usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE)
-        .expect("PROC_PIDPATHINFO_MAXSIZE must fit usize")
-        .min(max_bytes);
-    if buffer_len == 0 {
-        return Ok(None);
+    if max_bytes == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "executable path has no remaining byte budget",
+        ));
     }
+    // XNU's `proc_pidpath` rejects any buffer smaller than PROC_PIDPATHINFO_SIZE
+    // (1024) with ENOMEM and returns 0 on all errors, so always pass the full
+    // PROC_PIDPATHINFO_MAXSIZE buffer and check `errno` via `call_count_api`.
+    let buffer_len = usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE)
+        .expect("PROC_PIDPATHINFO_MAXSIZE must fit usize");
     let mut buffer = vec![0_u8; buffer_len];
-    let written_bytes = unsafe {
+    let written_bytes = call_count_api(|| unsafe {
         // SAFETY: buffer is valid for one proc_pidpath write and is not retained.
         libc::proc_pidpath(
             pid,
             buffer.as_mut_ptr().cast::<c_void>(),
             u32::try_from(buffer.len()).expect("path buffer length fits u32"),
         )
-    };
-    if written_bytes < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    })?;
     if written_bytes == 0 {
         return Ok(None);
     }
@@ -2022,6 +2053,12 @@ fn read_executable_path_bounded(pid: u32, max_bytes: usize) -> std::io::Result<O
     let written_bytes = usize::try_from(written_bytes)
         .expect("non-negative proc_pidpath byte count must fit usize");
     let written_bytes = checked_returned_buffer_len(written_bytes, buffer.len(), "proc_pidpath")?;
+    if written_bytes > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("executable path exceeds {max_bytes} byte limit"),
+        ));
+    }
     buffer.truncate(written_bytes);
     Ok(Some(PathBuf::from(OsStr::from_bytes(&buffer))))
 }

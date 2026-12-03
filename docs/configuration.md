@@ -42,14 +42,18 @@ that user's file below the home directory in the account database:
 doesn't exist, it reads root's default path. Your protected names, labels, and
 confirmation settings still apply to `sudo kick`.
 
-Root reads that file only if it's a regular file owned by the user who ran
-sudo. Anything else there, such as a symlink to another user's file, is an
-error, so root never reads it with its own permissions. `--config FILE` reads
-exactly the file you name.
+Root traverses the path below that home directory without following symlinks and
+reads the file only if it's a regular file owned by the user who ran sudo. Any
+symlink inside that path (including symlinked dotfiles or config directories) or
+a file owned by another user is an error, so root never follows user-controlled
+links with its own permissions. If your config lives behind a symlink or under
+`XDG_CONFIG_HOME`, pass it explicitly with `--config FILE`, which reads exactly
+the file you name.
 
-The user's own `XDG_CONFIG_HOME` is not visible under sudo. If your file lives
-there, pass it with `--config`. `SUDO_UID` is ignored unless the process is
-running as root.
+Preserved `HOME` and `XDG_CONFIG_HOME` values are ignored under sudo; when the
+invoking user has no file, Kickoutchi falls back to root's account-database
+config directory instead. `SUDO_UID` is ignored unless the process is running as
+root.
 
 A file you name with `--config` must exist and be readable. If it's missing,
 that's an error; Kickoutchi doesn't fall back to the default path or to built-in
@@ -284,10 +288,11 @@ the same way.
 If the text before a token's first colon is a known field name, the token is a
 structured term and must be valid. A token without a colon is plain search. An
 unrecognized `name:value` token is also plain search using the entire token, so
-`localhost:3000` and `future:value` search for that literal text. The exception
-is a lowercase name within two edits of a recognized field: `prot:tcp` or
-`lable:web` is rejected with a suggestion (`proto`, `label`) instead of
-silently searching for text that will never match.
+`localhost:3000` and `future:value` search for that literal text. The exception is a lowercase name close to a recognized field — within one edit
+for names up to four characters and within two edits for longer names:
+`prot:tcp` or `lable:web` is rejected with a suggestion (`proto`, `label`)
+instead of silently searching for text that will never match, while short
+colon-prefixed searches like `api:8080` or `pro:tcp` remain plain searches.
 
 Known field names are reserved. Using one a command doesn't support, such as
 `state:` on `list`, is an invalid-arguments error rather than a plain search.

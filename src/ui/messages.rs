@@ -4,15 +4,14 @@
 //! cleanup failure that lists every PID left stopped, stays readable here.
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 
 use crate::app::App;
 
-use super::{rendered_rows, status_messages, theme::Theme};
+use super::{ScrollableModal, render_scrollable_modal, status_messages, theme::Theme};
 
-pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
+pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, theme: Theme) -> u16 {
     let messages = status_messages(app);
     let lines = if messages.is_empty() {
         vec![Line::raw("No kill results or errors to show.")]
@@ -26,34 +25,24 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         }
         lines
     };
-    let block = Block::bordered()
-        .title("Kill Results and Errors")
-        .title_style(theme.title());
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
-    let total_rows = rendered_rows(&lines, usize::from(chunks[0].width));
-    let max_scroll = total_rows.saturating_sub(usize::from(chunks[0].height));
-    let scroll = usize::from(app.modal_scroll()).min(max_scroll);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
-            .wrap(Wrap { trim: false }),
-        chunks[0],
-    );
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Up/Down", theme.key()),
-            Span::raw(" scroll  "),
-            Span::styled("End", theme.key()),
-            Span::raw(" last line  "),
-            Span::styled("Esc", theme.key()),
-            Span::raw(" closes"),
-        ])),
-        chunks[1],
-    );
+    let footer = Line::from(vec![
+        Span::styled("Up/Down", theme.key()),
+        Span::raw(" scroll  "),
+        Span::styled("End", theme.key()),
+        Span::raw(" last line  "),
+        Span::styled("Esc", theme.key()),
+        Span::raw(" closes"),
+    ]);
+    render_scrollable_modal(
+        frame,
+        area,
+        ScrollableModal {
+            title: "Kill Results and Errors",
+            lines,
+            warning: None,
+            footer,
+        },
+        app.modal_scroll(),
+        theme,
+    )
 }

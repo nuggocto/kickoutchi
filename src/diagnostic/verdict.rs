@@ -639,11 +639,9 @@ fn applicable_gaps(
     snapshot: &NetworkSnapshot,
 ) -> (Vec<EvidenceGap>, u64) {
     let mut matching_owner_pids = std::collections::HashSet::new();
-    let mut complete_ownerless_active = false;
+    let mut ownerless_active = false;
     for socket in authoritative_sockets(endpoint, ipv6_mode, snapshot) {
-        complete_ownerless_active |= active_socket(socket)
-            && socket.owners.is_empty()
-            && socket.owner_completeness.is_complete();
+        ownerless_active |= active_socket(socket) && socket.owners.is_empty();
         for owner in &socket.owners {
             matching_owner_pids.insert(match owner {
                 OwnerObservation::Verified(identity) => identity.pid,
@@ -661,7 +659,7 @@ fn applicable_gaps(
             endpoint,
             ipv6_mode,
             &matching_owner_pids,
-            complete_ownerless_active,
+            ownerless_active,
             &snapshot.owner_completeness,
         ) {
             continue;
@@ -680,7 +678,7 @@ fn gap_applies(
     endpoint: &EndpointIdentity,
     ipv6_mode: Ipv6Mode,
     matching_owner_pids: &std::collections::HashSet<u32>,
-    complete_ownerless_active: bool,
+    ownerless_active: bool,
     global_owner_completeness: &crate::observation::OwnerCompleteness,
 ) -> bool {
     if let Some(affected) = &gap.endpoint
@@ -692,7 +690,7 @@ fn gap_applies(
         && gap.endpoint.is_none()
         && gap.impact == crate::observation::EvidenceImpact::Ownership
     {
-        return complete_ownerless_active && !global_owner_completeness.is_complete();
+        return ownerless_active && !global_owner_completeness.is_complete();
     }
     let Some(pid) = gap.pid else {
         return true;
@@ -705,7 +703,7 @@ fn gap_applies(
     }
     gap.endpoint.is_none()
         && gap.impact == crate::observation::EvidenceImpact::Ownership
-        && complete_ownerless_active
+        && ownerless_active
         && !global_owner_completeness.is_complete()
 }
 

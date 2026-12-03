@@ -11,9 +11,9 @@ use crate::app::{TreeConfirmStage, TreeKillConfirmation};
 use crate::display::sanitize;
 use crate::process::{ConfirmationRequirement, KillTarget, WarningScope};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::wrapped_rows;
 use super::{field, rendered_rows, theme::Theme};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{wrapped_rows, wrapped_rows_line};
 
 /// Ceiling on the node preview inside the tree confirmation modal. The actual
 /// number of preview rows is budgeted per render from the modal height, so the
@@ -153,7 +153,7 @@ fn tree_confirmation_lines(
     tail.push(Line::raw(""));
     tail.push(tree_instruction_line(confirmation, theme));
     if preview_ready {
-        tail.push(field("Input", confirmation.input.clone(), theme));
+        tail.push(field("Input", sanitize(&confirmation.input), theme));
     }
     if let Some(error) = &confirmation.error {
         tail.push(Line::styled(format!("Error: {error}"), theme.warning()));
@@ -202,7 +202,7 @@ fn fitting_preview_nodes(
     let mut node_rows = 0;
     let mut fitting_nodes = 0;
     for (index, line) in node_lines.iter().enumerate() {
-        node_rows += wrapped_rows(&line.to_string(), content_cols);
+        node_rows += wrapped_rows_line(line, content_cols);
         let count = index + 1;
         let omitted_rows = if preview_len > count {
             wrapped_rows(&omitted_count_text(preview_len - count), content_cols)
@@ -349,7 +349,7 @@ fn confirmation_lines(
     lines.push(Line::raw(""));
     lines.push(instruction_line(confirmation, theme));
     if confirmation.requirement != ConfirmationRequirement::Yes {
-        lines.push(field("Input", confirmation.input.clone(), theme));
+        lines.push(field("Input", sanitize(&confirmation.input), theme));
     }
     if let Some(error) = &confirmation.error {
         lines.push(Line::styled(format!("Error: {error}"), theme.warning()));

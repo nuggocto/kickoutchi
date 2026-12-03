@@ -264,7 +264,7 @@ pub(crate) struct OwnerSetDto<'a> {
     owners: Vec<&'a OwnerObservation>,
     omitted_owner_count: u64,
     completeness: &'static str,
-    reasons: Vec<&'static str>,
+    reasons: Cow<'a, [&'static str]>,
 }
 
 impl<'a> OwnerSetDto<'a> {
@@ -283,28 +283,22 @@ impl<'a> OwnerSetDto<'a> {
             owners: sorted,
             omitted_owner_count,
             completeness,
-            reasons,
+            reasons: Cow::Owned(reasons),
         })
     }
 
-    fn from_sorted_indices(
-        socket: &'a SocketObservation,
-        owner_indices: &[usize],
-    ) -> Result<Self, PublicOutputError> {
-        let owners = owner_indices
+    fn from_socket_index(socket: &'a SocketObservation, index: &'a SocketIndex) -> Self {
+        let owners = index
+            .owner_indices
             .iter()
-            .map(|&index| &socket.owners[index])
+            .map(|&owner_index| &socket.owners[owner_index])
             .collect();
-        let omitted = socket.owners.len().saturating_sub(owner_indices.len());
-        let omitted_owner_count =
-            u64::try_from(omitted).map_err(|_| PublicOutputError::CountOutOfRange)?;
-        let (completeness, reasons) = owner_completeness_parts(&socket.owner_completeness)?;
-        Ok(Self {
+        Self {
             owners,
-            omitted_owner_count,
-            completeness,
-            reasons,
-        })
+            omitted_owner_count: index.omitted_owner_count,
+            completeness: owner_completeness_name(&socket.owner_completeness),
+            reasons: Cow::Borrowed(&index.owner_reasons),
+        }
     }
 }
 
@@ -324,6 +318,19 @@ pub(crate) struct EvidenceGapDto<'a> {
     pid: Option<u32>,
     affected_pid_count: Option<u64>,
     message: Cow<'a, str>,
+}
+
+impl<'a> EvidenceGapDto<'a> {
+    fn from_sanitized_message(gap: &'a EvidenceGap, message: &'a str) -> Self {
+        Self {
+            code: evidence_gap_code_name(gap.code),
+            impact: evidence_impact_name(gap.impact),
+            endpoint: gap.endpoint.as_ref().map(EndpointDto::from),
+            pid: gap.pid,
+            affected_pid_count: gap.affected_pid_count(),
+            message: Cow::Borrowed(message),
+        }
+    }
 }
 
 impl<'a> From<&'a EvidenceGap> for EvidenceGapDto<'a> {
@@ -472,14 +479,14 @@ struct SocketDto<'a> {
 impl<'a> SocketDto<'a> {
     fn from_index(
         socket: &'a SocketObservation,
-        owner_indices: &[usize],
+        index: &'a SocketIndex,
         labels: &'a LabelRegistry,
     ) -> Result<Self, PublicOutputError> {
         Ok(Self {
             endpoint: EndpointDto::from(&socket.local_endpoint),
             state: SocketStateDto::from(socket.state),
             timer: socket.timer.map(TimerDto::new).transpose()?,
-            owners: OwnerSetDto::from_sorted_indices(socket, owner_indices)?,
+            owners: OwnerSetDto::from_socket_index(socket, index),
             socket_token: socket.socket_token.map(SocketTokenDto::from),
             label: labels.resolve(&socket.local_endpoint),
         })
@@ -573,7 +580,9 @@ impl<'a> SnapshotDto<'a> {
 
         // Reject invalid path encodings before writing any portion of the document.
         for identity in &process_identities {
-            if let Some(path) = snapshot.processes[*identity].executable_path.as_deref() {
+            if let Some(path) = snapshot.processes[*identity].executable_path.as_deref()
+                && path.to_str().is_none()
+            {
                 serde_json::to_string(path).map_err(PublicOutputError::Serialization)?;
             }
         }
@@ -653,11 +662,12 @@ impl Serialize for GapSequence<'_> {
     where
         S: Serializer,
     {
-        serializer.collect_seq(
-            self.indices
-                .iter()
-                .map(|index| EvidenceGapDto::from(&self.snapshot.evidence_gaps[index.gap_index])),
-        )
+        serializer.collect_seq(self.indices.iter().map(|index| {
+            EvidenceGapDto::from_sanitized_message(
+                &self.snapshot.evidence_gaps[index.gap_index],
+                &index.message,
+            )
+        }))
     }
 }
 
@@ -675,7 +685,7 @@ impl Serialize for SocketSequence<'_> {
         let mut sequence = serializer.serialize_seq(Some(self.indices.len()))?;
         for index in self.indices {
             let socket = &self.snapshot.sockets[index.source_index];
-            let dto = SocketDto::from_index(socket, &index.owner_indices, self.labels)
+            let dto = SocketDto::from_index(socket, index, self.labels)
                 .map_err(serde::ser::Error::custom)?;
             sequence.serialize_element(&dto)?;
         }
