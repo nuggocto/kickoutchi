@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.3] - 2026-12-03
+
+### Security
+
+- On Linux and macOS, implicit configuration loading under `sudo` now ignores
+  preserved `HOME` and `XDG_CONFIG_HOME` environment variables (falling back to
+  root's account-database config directory instead) and traverses every
+  component below the invoking user's home directory with `openat(..., O_NOFOLLOW)`.
+  Any symlink inside that path — including symlinked dotfiles or config
+  directories — is rejected without being followed; pass symlinked dotfiles
+  explicitly with `--config FILE`. On Linux, unmapped `SUDO_UID` values inside
+  single-UID user namespaces (`unshare --user --map-root-user`) are ignored so
+  rootless namespaces do not treat themselves as `sudo` elevations.
+
+### Fixed
+
+- Scoped `--tree` and `--group` kills now bind preview-discovered protected root
+  names (after verifying start markers) before printing the confirmation banner
+  or prompting, and re-verify that name across both port and process-table
+  revalidation so a root changing to another protected program cannot inherit
+  confirmation.
+- Fresh scoped tree/group scans now refuse nameless members (`process_name`
+  missing) before sending `SIGSTOP`, and `freeze_sweep` checks for missing names
+  before stopping newly discovered members while unrelated nameless host
+  processes remain ignored.
+- On Linux, `/proc/<pid>/status` keeps both real and effective UIDs so
+  mixed-credential targets still trigger owner-mismatch warnings for both root
+  and non-root callers without relaxing `--yes` confirmation gates.
+- On Linux, `/proc/mounts` visibility checks parse raw bytes so unrelated
+  non-UTF-8 mount paths no longer abort `--tree` or `--group` scans, and empty
+  `/proc/<pid>/comm` on unrelated processes no longer aborts tree collection.
+- On Windows, exited or recycled parent PIDs (`parent_start > child_start`) are
+  no longer marked as unverified parent edges that falsely block `--tree`,
+  `ProcessCommandLineInformation` reserves trailing UTF-16 NUL room and bounds
+  returned lengths cleanly, post-commit sweeps short-circuit once termination is
+  withheld, and `QueryInformationJobObject` reports oversized membership at the
+  tree cap.
+- On macOS, `proc_pidpath` always passes the full `PROC_PIDPATHINFO_MAXSIZE`
+  buffer with `errno` checking before applying byte budgets, child-PID
+  enumeration refuses silent truncation at the buffer cap, and child-process
+  context uses `proc_listchildpids`.
+- Evidence-gap retention deduplicates in-pass collector gaps in place and
+  unverified-owner gaps per endpoint so repeated gaps never exhaust the 4,096
+  slot budget or inflate `omitted_evidence_gap_count`; raced native ownership is
+  now propagated to `SnapshotCompleteness::Raced`.
+- `kick why` retains global `OwnerPermissionDenied` gaps on ownerless sockets in
+  partial scopes (such as nested Linux PID namespaces), and `kick watch` keeps
+  ownerless sockets under global ownership gaps `indeterminate` for
+  `unprotected` / `protected:false` filters while avoiding false `indeterminate`
+  on unrelated plain searches.
+- In the TUI, in-flight background refreshes no longer drop context warnings on
+  an open kill confirmation modal, pressing `Up` after `End` in scrollable
+  modals scrolls immediately, and confirmation input and fatal error strings are
+  sanitized before rendering.
+
+### Changed
+
+- Filter field typo detection now uses edit distance `1` for short prefixes (up
+  to 4 characters) and `2` for longer prefixes, so plain colon searches such as
+  `api:8080`, `git:9418`, or `pro:tcp` remain plain searches while `prot:tcp`
+  and `lable:web` still suggest `proto` and `label`.
+
 ## [1.7.2] - 2026-11-23
 
 ### Fixed
@@ -1967,7 +2029,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tracing` diagnostics routed to stderr only, never the TUI surface.
 - Unit tests for the quit predicate, including the key-release edge case.
 
-[Unreleased]: https://github.com/nuggocto/kickoutchi/compare/v1.7.2...HEAD
+[Unreleased]: https://github.com/nuggocto/kickoutchi/compare/v1.7.3...HEAD
+[1.7.3]: https://github.com/nuggocto/kickoutchi/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/nuggocto/kickoutchi/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/nuggocto/kickoutchi/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/nuggocto/kickoutchi/compare/v1.6.0...v1.7.0
