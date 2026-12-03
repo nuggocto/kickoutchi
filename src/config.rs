@@ -584,7 +584,8 @@ fn default_config_paths() -> Vec<DefaultConfigFile> {
         let sudo_uid = sudo_invoker_uid(
             crate::process::current_user_id(),
             std::env::var_os("SUDO_UID").as_deref(),
-        );
+        )
+        .filter(|&uid| unix_sudo_uid_is_mapped(uid));
         let sudo_home = sudo_uid.and_then(|uid| {
             crate::account::home_dir(uid)
                 .and_then(absolute)
@@ -721,6 +722,65 @@ fn sudo_invoker_uid(effective_uid: u32, sudo_uid: Option<&std::ffi::OsStr>) -> O
     }
     let uid = sudo_uid?.to_str()?.parse::<u32>().ok()?;
     (uid != 0).then_some(uid)
+}
+
+#[cfg(target_os = "macos")]
+const fn unix_sudo_uid_is_mapped(_uid: u32) -> bool {
+    true
+}
+
+/// Confirm that `SUDO_UID` is actually mapped in this Linux user namespace.
+///
+/// Inside an unprivileged `unshare --user --map-root-user` namespace (for
+/// example rootless containers or namespace-isolated tests that inherit a
+/// stale `SUDO_UID` from an outer `sudo`), `geteuid()` is `0` while the
+/// single mapped range is `0 <host_uid> 1`, so `SUDO_UID` does not exist in
+/// the namespace and `/root` is inaccessible. Ignoring `SUDO_UID` when it is
+/// unmapped avoids treating fake userns root as a `sudo` elevation, while
+/// failing closed (`true`) whenever `/proc/self/uid_map` cannot be parsed.
+#[cfg(target_os = "linux")]
+fn unix_sudo_uid_is_mapped(uid: u32) -> bool {
+    const UID_MAP_MAX_BYTES: usize = 4_096;
+    let Ok(file) = std::fs::File::open("/proc/self/uid_map") else {
+        return true;
+    };
+    let mut bytes = Vec::new();
+    let Ok(_) = file
+        .take(u64::try_from(UID_MAP_MAX_BYTES + 1).expect("uid_map limit fits u64"))
+        .read_to_end(&mut bytes)
+    else {
+        return true;
+    };
+    if bytes.len() > UID_MAP_MAX_BYTES {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return true;
+    };
+    uid_map_contains_uid(text, uid).unwrap_or(true)
+}
+
+#[cfg(target_os = "linux")]
+fn uid_map_contains_uid(uid_map: &str, uid: u32) -> Option<bool> {
+    let mut parsed_any = false;
+    let target = u64::from(uid);
+    for line in uid_map.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(inside) = fields.next() else {
+            continue;
+        };
+        let inside = inside.parse::<u64>().ok()?;
+        let _outside = fields.next()?.parse::<u64>().ok()?;
+        let length = fields.next()?.parse::<u64>().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        parsed_any = true;
+        if target >= inside && target - inside < length {
+            return Some(true);
+        }
+    }
+    parsed_any.then_some(false)
 }
 
 #[cfg(test)]
@@ -1409,6 +1469,31 @@ label = "web"
         assert_eq!(sudo_invoker_uid(0, Some(OsStr::new("-1"))), None);
         assert_eq!(sudo_invoker_uid(0, Some(OsStr::new("someone"))), None);
         assert_eq!(sudo_invoker_uid(0, None), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uid_map_distinguishes_real_sudo_from_single_uid_user_namespace() {
+        use super::uid_map_contains_uid;
+
+        // Initial host user namespace: real sudo maps invoker UID.
+        assert_eq!(
+            uid_map_contains_uid("         0          0 4294967295\n", 1001),
+            Some(true)
+        );
+        // Rootful container with mapped user range: sudo inside container maps invoker UID.
+        assert_eq!(
+            uid_map_contains_uid("         0     100000      65536\n", 1001),
+            Some(true)
+        );
+        // Unprivileged `unshare --user --map-root-user`: only UID 0 is mapped.
+        assert_eq!(
+            uid_map_contains_uid("         0       1001          1\n", 1001),
+            Some(false)
+        );
+        // Empty or malformed uid_map fails closed (`None` -> caller treats as mapped).
+        assert_eq!(uid_map_contains_uid("", 1001), None);
+        assert_eq!(uid_map_contains_uid("not-a-map\n", 1001), None);
     }
 
     #[test]
