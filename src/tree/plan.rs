@@ -91,6 +91,11 @@ impl<'a> ProcessTreeIndex<'a> {
         })
     }
 
+    /// Keep the lookup for inspection after the descendant walk is complete.
+    pub(crate) fn into_by_pid(self) -> HashMap<u32, &'a TreeProcessInfo> {
+        self.by_pid
+    }
+
     pub(crate) fn process(&self, pid: u32) -> Option<&'a TreeProcessInfo> {
         self.by_pid.get(&pid).copied()
     }

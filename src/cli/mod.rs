@@ -780,8 +780,8 @@ fn run_inspect(
         .map(PortEntryView::from)
         .collect::<Vec<_>>();
     let deleted_executables = deleted_executables_in(&report_scope);
-    let command_line_identities = inspect::command_line_scope_identities(target_pid, &snapshot);
-    let command_line = platform::inspect_command_line_reader(&command_line_identities);
+    let command_line =
+        platform::inspect_command_line_reader(report_scope.command_line_identities());
     match inspect::render_family_report_with_scope(
         target_pid,
         &snapshot,
@@ -802,7 +802,7 @@ fn run_inspect(
 
 /// Processes in an inspect report whose executable was deleted or replaced.
 fn deleted_executables_in(
-    scope: &inspect::InspectScope,
+    scope: &inspect::InspectScope<'_>,
 ) -> std::collections::HashMap<u32, std::path::PathBuf> {
     scope
         .port_identities()

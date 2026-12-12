@@ -68,6 +68,7 @@ fn run(
         snapshot,
         BatchIo {
             context: &mut no_context,
+            fresh_context: &mut no_context,
             prompt: &mut |text| {
                 record.borrow_mut().prompts.push(text.to_owned());
                 Ok(answer.to_owned())
@@ -275,6 +276,7 @@ fn a_later_selector_that_fails_revalidation_is_reported_with_its_own_ports() {
     let config = Config::default();
     let mut io = BatchIo {
         context: &mut no_context,
+        fresh_context: &mut no_context,
         prompt: &mut |_| panic!("delivery must not prompt"),
         fresh_snapshot: &mut || Ok(fresh.clone()),
         prepare: &mut |pid| Ok(pid),
@@ -373,6 +375,34 @@ fn summary_counts_outcomes_and_details_only_problems() {
         "{lines:?}"
     );
     assert_eq!(lines.len(), 4);
+}
+
+#[test]
+fn partial_visibility_limits_port_claims_and_retry_scope_per_survivor() {
+    let rows = rows();
+    let web = KillTarget::from_entries(101, [crate::model::PortEntryView::from(&rows[0])], None);
+    let api = KillTarget::from_entries(102, [crate::model::PortEntryView::from(&rows[1])], None);
+    let settled = settle::SettleReport {
+        exited: vec![],
+        running: vec![101, 102],
+        unknown: vec![],
+        ports: settle::PortsStatus::PartiallyVerified,
+        visible_ports: web.ports.clone(),
+        survivors_with_visible_ports: vec![101],
+    };
+    let lines = super::summary_lines(&super::Summary {
+        mode: KillMode::Terminate,
+        total: 2,
+        delivered: &[&web, &api],
+        verified: 2,
+        ports: 2,
+        settled: &settled,
+        failures: &[],
+    });
+    assert!(lines[0].contains("1 of 2 confirmed port(s) still visible, 1 unverified"));
+    assert!(lines[1].contains("--pid 101 --force"));
+    assert!(lines[2].contains("--pid 102 --tree --force"));
+    assert!(lines[3].contains("still visible: TCP 127.0.0.1:3000"));
 }
 
 #[test]

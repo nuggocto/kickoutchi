@@ -43,7 +43,7 @@ crossterm = "0.29.0"
 # file is only read, so toml needs no writer.
 clap = { version = "4.6.1", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 toml = { version = "1.1.2", default-features = false, features = ["parse", "serde", "std"] }
 
 # Typed errors keep module boundaries explicit.

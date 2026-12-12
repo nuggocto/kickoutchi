@@ -35,14 +35,12 @@ pub(crate) use execute::{TreeKillOutcome, TreeRefusalClass};
 pub(crate) use execute::{
     TreeKillReport, execute_group_kill, execute_tree_kill, pin_root_before_revalidation,
 };
-#[cfg(windows)]
-pub(crate) use plan::plan_process_tree_with_index;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use plan::{GroupPlanError, ProcessGroupTarget, group_scope_word, plan_process_group};
 pub(crate) use plan::{
     PROCESS_TREE_INDEX_MAX, ProcessTreeIndex, ProcessTreeNode, ProcessTreeTarget, TreePlanError,
-    format_pid_list, plan_error_outcome, plan_process_tree, preflight_outcome,
-    root_protection_outcome, tree_scope_word, word_confirmation_matches,
+    format_pid_list, plan_error_outcome, plan_process_tree, plan_process_tree_with_index,
+    preflight_outcome, root_protection_outcome, tree_scope_word, word_confirmation_matches,
 };
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

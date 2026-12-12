@@ -25,7 +25,7 @@ use crate::public_output::{
     EndpointDto, EvidenceDto, EvidenceGapDto, OwnerSetDto, PublicOutputError, SocketStateDto,
     SocketTokenDto, socket_state_name, unix_milliseconds,
 };
-use crate::query::{FilterTerm, QueryCapabilities};
+use crate::query::QueryCapabilities;
 use crate::watch::{
     BaselineEvents, Certainty, DiffError, EventKind, PreparedSnapshot, SnapshotDiff,
     WATCH_EVENT_BATCH_MAX, WATCH_EVENT_EVIDENCE_MAX, WATCH_EVENT_GAPS_MAX, WATCH_FAILURES_MAX,
@@ -99,7 +99,7 @@ struct WatchOptions {
     address: Option<IpAddr>,
     scope_id: Option<NonZeroU32>,
     port: Option<u16>,
-    terms: Vec<FilterTerm>,
+    filter: filter::WatchFilter,
     filter_active: bool,
     /// Drop `indeterminate` events instead of emitting them.
     matched_only: bool,
@@ -168,7 +168,7 @@ impl WatchOptions {
                 || args.scope_id.is_some()
                 || args.port.is_some()
                 || !terms.is_empty(),
-            terms,
+            filter: terms.into(),
             matched_only: args.matched_only,
             interval,
             duration,
@@ -732,7 +732,7 @@ fn write_ordered_events(
                     observation,
                     event,
                     filter_result,
-                    &options.terms,
+                    options.filter.owner_pid,
                     config,
                     previous_gap_index,
                     current_gap_index,
@@ -851,7 +851,7 @@ fn parse_address(value: &str) -> Result<IpAddr, String> {
 
 mod filter;
 
-use filter::{FilterCache, FilterResult, OwnerPidConstraint, evaluate_event, owner_pid_constraint};
+use filter::{FilterCache, FilterResult, OwnerPidConstraint, evaluate_event};
 #[cfg(test)]
 use filter::{Truth, evaluate_side};
 
@@ -921,7 +921,7 @@ fn write_endpoint_event(
     observation: ObservationTimes,
     event: WatchEvent<'_>,
     filter_result: FilterResult,
-    filter_terms: &[FilterTerm],
+    owner_pid_constraint: OwnerPidConstraint,
     config: &Config,
     previous_gap_index: Option<&GapIndex>,
     current_gap_index: Option<&GapIndex>,
@@ -931,7 +931,12 @@ fn write_endpoint_event(
     }
     let socket = event.event_socket();
     let (evidence_gaps, omitted_gap_count) = if filter_result == FilterResult::Indeterminate {
-        event_gap_dtos(event, filter_terms, previous_gap_index, current_gap_index)
+        event_gap_dtos(
+            event,
+            owner_pid_constraint,
+            previous_gap_index,
+            current_gap_index,
+        )
     } else {
         (Vec::new(), 0)
     };
@@ -1116,13 +1121,12 @@ fn retain_bounded_gap<'a>(gaps: &mut Vec<&'a EvidenceGap>, gap: &'a EvidenceGap)
 
 fn event_gap_dtos<'a>(
     event: WatchEvent<'a>,
-    filter_terms: &[FilterTerm],
+    owner_pid_constraint: OwnerPidConstraint,
     previous_index: Option<&GapIndex>,
     current_index: Option<&GapIndex>,
 ) -> (Vec<EvidenceGapDto<'a>>, u64) {
     let mut gaps = Vec::with_capacity(WATCH_EVENT_GAPS_MAX);
     let mut total = 0u64;
-    let owner_pid_constraint = owner_pid_constraint(filter_terms);
     if let (Some(side), Some(index)) = (event.previous(), previous_index) {
         index.append(
             side.snapshot,

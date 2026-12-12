@@ -181,6 +181,24 @@ fn closed_ports_do_not_end_the_wait_for_a_running_process() {
 }
 
 #[test]
+fn raced_snapshot_preserves_visible_ports_without_inferring_other_exits() {
+    let target = target_on(&[3000, 3001]);
+    let (report, script) = Script::run_snapshots(
+        &[],
+        &target,
+        |_| {
+            let mut snapshot = snapshot_from_test_rows(vec![entry(3000)]);
+            snapshot.completeness = SnapshotCompleteness::Raced;
+            Ok(snapshot)
+        },
+        |_, _| unreachable!(),
+    );
+    assert_eq!(script.port_polls, SETTLE_ATTEMPTS_MAX);
+    assert_eq!(report.ports, PortsStatus::PartiallyVerified);
+    assert_eq!(report.visible_ports, target_on(&[3000]).ports);
+}
+
+#[test]
 fn incomplete_snapshot_never_claims_ports_cleared() {
     let target = target_on(&[3000]);
     let (report, script) = Script::run_snapshots(

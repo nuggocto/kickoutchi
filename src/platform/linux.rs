@@ -1666,6 +1666,16 @@ fn read_link_bounded(path: &Path, max_bytes: usize) -> std::io::Result<PathBuf> 
 }
 
 fn collect_process_context_from(proc_root: &Path, pid: u32) -> ProcessContext {
+    process_context_with_children(proc_root, pid, || {
+        collect_child_processes_from(proc_root, pid)
+    })
+}
+
+fn process_context_with_children(
+    proc_root: &Path,
+    pid: u32,
+    children: impl FnOnce() -> ChildProcessSnapshot,
+) -> ProcessContext {
     let process_dir = proc_root.join(pid.to_string());
     let caller_uid = crate::process::current_user_id();
     let owner_uid = read_process_status(&process_dir.join("status"))
@@ -1677,40 +1687,76 @@ fn collect_process_context_from(proc_root: &Path, pid: u32) -> ProcessContext {
     ProcessContext {
         owner_uid,
         process_start_time_marker,
-        children: collect_child_processes_from(proc_root, pid),
+        children: children(),
     }
 }
 
-fn collect_child_processes_from(proc_root: &Path, parent_pid: u32) -> ChildProcessSnapshot {
-    let Ok(pids) = process_ids(proc_root) else {
-        return ChildProcessSnapshot::default();
-    };
+/// The batch banner only needs child counts. Index bounded PID lists once
+/// per pass, but read UID and start time separately for every selector.
+pub(crate) fn batch_context_reader() -> impl FnMut(u32) -> ProcessContext {
+    batch_context_reader_from(Path::new(PROC_ROOT))
+}
 
-    let mut children = Vec::new();
-    let mut truncated = false;
-    for pid in pids {
-        if pid == parent_pid {
-            continue;
-        }
-        let process_dir = proc_root.join(pid.to_string());
-        let Ok(status) = read_process_status(&process_dir.join("status")) else {
-            continue;
-        };
-        if status.parent_pid != Some(parent_pid) {
-            continue;
-        }
-
-        if children.len() == MAX_CHILD_PROCESSES {
-            truncated = true;
-            break;
-        }
-        let process_name = read_process_name(&process_dir).ok().flatten();
-        children.push(ChildProcess { pid, process_name });
+fn batch_context_reader_from(proc_root: &Path) -> impl FnMut(u32) -> ProcessContext + '_ {
+    let mut index = None;
+    move |pid| {
+        process_context_with_children(proc_root, pid, || {
+            let by_parent = index.get_or_insert_with(|| index_children(proc_root));
+            let children = by_parent.get(&pid).map_or(&[][..], Vec::as_slice);
+            child_snapshot(children.iter().copied(), |_| None)
+        })
     }
+}
 
+fn index_children(proc_root: &Path) -> HashMap<u32, Vec<u32>> {
+    let mut by_parent = HashMap::<u32, Vec<u32>>::new();
+    for (parent, child) in parent_child_pairs(proc_root) {
+        let children = by_parent.entry(parent).or_default();
+        // Keep one extra PID to distinguish an exact fit from a truncated list.
+        if children.len() <= MAX_CHILD_PROCESSES {
+            children.push(child);
+        }
+    }
+    by_parent
+}
+
+fn parent_child_pairs(proc_root: &Path) -> impl Iterator<Item = (u32, u32)> + '_ {
+    process_ids(proc_root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|pid| {
+            let status =
+                read_process_status(&proc_root.join(pid.to_string()).join("status")).ok()?;
+            let parent = status.parent_pid?;
+            (parent != pid).then_some((parent, pid))
+        })
+}
+
+fn collect_child_processes_from(proc_root: &Path, parent_pid: u32) -> ChildProcessSnapshot {
+    let pids = parent_child_pairs(proc_root)
+        .filter_map(|(parent, child)| (parent == parent_pid).then_some(child));
+    child_snapshot(pids, |pid| {
+        read_process_name(&proc_root.join(pid.to_string()))
+            .ok()
+            .flatten()
+    })
+}
+
+fn child_snapshot(
+    mut pids: impl Iterator<Item = u32>,
+    name: impl Fn(u32) -> Option<String>,
+) -> ChildProcessSnapshot {
+    let children = pids
+        .by_ref()
+        .take(MAX_CHILD_PROCESSES)
+        .map(|pid| ChildProcess {
+            pid,
+            process_name: name(pid),
+        })
+        .collect();
     ChildProcessSnapshot {
         children,
-        truncated,
+        truncated: pids.next().is_some(),
     }
 }
 

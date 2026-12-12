@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Updated `serde_json` to 1.0.157 in the application and fuzz workspaces to
+  address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
+
+### Fixed
+
+- Batch termination reports distinguish visible ports from unverified ones after
+  an incomplete refresh. Retry hints use each surviving process's verified ports
+  to avoid unnecessarily recommending tree termination.
+- `inspect` marks group coverage as unknown when it cannot enumerate the whole
+  tree and suppresses termination hints for scopes that fail preflight.
+- `watch` suppresses endpoint events for contradictory PID or protection filters
+  even when ownership information is incomplete.
+
+### Changed
+
+- Inspection reuses the process index. On Linux, batch termination scans for
+  children once per pass and rebuilds the index after confirmation.
+- The Unix shell installer shares storage between byte-identical `kick` and
+  `kickoutchi` binaries on filesystems supporting hard links.
+
 ## [1.7.3] - 2026-12-03
 
 ### Security

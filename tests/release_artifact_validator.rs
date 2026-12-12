@@ -1510,8 +1510,13 @@ download_binary_and_run_installer() {{
     done
     [ "$_download_result" = "1" ] || exit 1
     mkdir -p "$INSTALL_DIR" "$RECEIPT_HOME"
-    printf 'installed' > "$INSTALL_DIR/kick"
-    printf 'installed' > "$INSTALL_DIR/kickoutchi"
+    local _install_temp
+    _install_temp=$(mktemp -d "$INSTALL_DIR/tmp.XXXXXXXXXX")
+    printf 'installed' > "$_install_temp/kick"
+    printf 'installed' > "$_install_temp/kickoutchi"
+    # Like the above, but no aliases
+    ensure mv "$_install_temp/kick" "$_install_temp/kickoutchi" "$INSTALL_DIR"
+    rmdir "$_install_temp"
     printf 'installed' > "$INSTALL_DIR/kickoutchi-update"
     printf 'receipt' > "$RECEIPT_HOME/kickoutchi-receipt.json"
     rm -rf "$_dir"
@@ -1530,6 +1535,55 @@ verify_checksum() {{
 download_binary_and_run_installer "$@" || exit 1
 "#
         )
+    }
+
+    #[cfg(unix)]
+    fn check_installed_aliases(
+        installer_path: &Path,
+        temporary: &Path,
+        install_root: &Path,
+        url: &str,
+    ) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let short = install_root.join("bin/kick");
+        let canonical = install_root.join("bin/kickoutchi");
+        for path in [&short, &canonical] {
+            require_installed_binary(path).expect("both names remain regular files");
+        }
+        assert_eq!(
+            fs::metadata(&short).unwrap().ino(),
+            fs::metadata(&canonical).unwrap().ino()
+        );
+        fs::remove_file(&short).unwrap();
+        assert_eq!(fs::read(&canonical).unwrap(), b"installed");
+
+        // A failed hard link must leave both staged files available.
+        let script = fs::read_to_string(installer_path).unwrap();
+        let unsupported = script.replace("set -u", "set -u\nln() { return 1; }");
+        fs::write(installer_path, unsupported).unwrap();
+        let fallback =
+            run_generated_installer("sh", installer_path, temporary, install_root, url).unwrap();
+        assert!(fallback.status.success());
+        assert_ne!(
+            fs::metadata(&short).unwrap().ino(),
+            fs::metadata(&canonical).unwrap().ino()
+        );
+        assert_eq!(fs::read(&short).unwrap(), b"installed");
+
+        // A subsequent update with distinct contents must preserve both files.
+        let different = script.replace(
+            "printf 'installed' > \"$_install_temp/kick\"",
+            "printf 'different' > \"$_install_temp/kick\"",
+        );
+        fs::write(installer_path, different).unwrap();
+        let update =
+            run_generated_installer("sh", installer_path, temporary, install_root, url).unwrap();
+        assert!(update.status.success());
+        assert_eq!(fs::read(&short).unwrap(), b"different");
+        assert_eq!(fs::read(&canonical).unwrap(), b"installed");
+
+        fs::write(installer_path, script).unwrap();
     }
 
     #[cfg(unix)]
@@ -1602,6 +1656,8 @@ download_binary_and_run_installer "$@" || exit 1
             "hardened installer rejected valid artifacts: stderr={}",
             String::from_utf8_lossy(&valid.stderr)
         );
+
+        check_installed_aliases(&installer_path, &dir.path, &install_root, &url);
 
         // Corrupted archive, corrupted updater, and missing SHA-256 tool must
         // all fail closed without modifying pre-existing installed files.

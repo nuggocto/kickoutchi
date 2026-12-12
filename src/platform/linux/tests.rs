@@ -2024,6 +2024,23 @@ fn proc_pid_namespace_guard_requires_matching_self_link_and_single_nspid() {
 }
 
 #[test]
+fn batch_child_index_is_scoped_to_one_pass_and_keeps_identity_reads_fresh() {
+    let root = temp_proc_root("batch-context");
+    write_process(&root, 100, "parent", 1);
+    write_process(&root, 101, "worker", 100);
+    let mut plan = super::batch_context_reader_from(&root);
+    assert_eq!(plan(100).children.children[0].pid, 101);
+    write_process(&root, 102, "new-worker", 100);
+    fs::remove_file(root.join("100/stat")).unwrap();
+    let repeated = plan(100);
+    assert_eq!(repeated.children.children.len(), 1);
+    assert_eq!(repeated.process_start_time_marker, None);
+    let mut fresh = super::batch_context_reader_from(&root);
+    assert_eq!(fresh(100).children.children.len(), 2);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn child_process_collection_is_bounded() {
     let proc_root = temp_proc_root("bounded-children");
     write_process(&proc_root, 100, "parent", 1);
@@ -2037,6 +2054,9 @@ fn child_process_collection_is_bounded() {
 
     assert_eq!(children.children.len(), MAX_CHILD_PROCESSES);
     assert!(children.truncated);
+    let batch = super::batch_context_reader_from(&proc_root)(100);
+    assert_eq!(batch.children.children.len(), MAX_CHILD_PROCESSES);
+    assert!(batch.children.truncated);
     fs::remove_dir_all(proc_root).expect("test proc root must clean up");
 }
 

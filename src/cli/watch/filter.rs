@@ -48,6 +48,21 @@ pub(super) enum OwnerPidConstraint {
     Impossible,
 }
 
+#[derive(Debug)]
+pub(super) struct WatchFilter {
+    terms: Vec<FilterTerm>,
+    pub(super) owner_pid: OwnerPidConstraint,
+}
+
+impl From<Vec<FilterTerm>> for WatchFilter {
+    fn from(terms: Vec<FilterTerm>) -> Self {
+        Self {
+            owner_pid: owner_pid_constraint(&terms),
+            terms,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct FilterCache {
     processes: HashMap<ProcessIdentity, NormalizedProcessMetadata>,
@@ -177,11 +192,16 @@ pub(super) fn evaluate_side(
     config: &Config,
     cache: &mut FilterCache,
 ) -> Truth {
-    if options.terms.is_empty() {
+    let owner_pid_constraint = options.filter.owner_pid;
+    if owner_pid_constraint == OwnerPidConstraint::Impossible {
+        return Truth::False;
+    }
+    let terms = &options.filter.terms;
+    if terms.is_empty() {
         return Truth::True;
     }
     let label = config.labels.resolve(&socket.local_endpoint);
-    if options.terms.iter().any(|term| {
+    if terms.iter().any(|term| {
         owner_independent(term)
             && evaluate_term(
                 snapshot, socket, None, label, term, false, config, cache, true,
@@ -189,16 +209,14 @@ pub(super) fn evaluate_side(
     }) {
         return Truth::False;
     }
-    let common_plain_matches = options
-        .terms
+    let common_plain_matches = terms
         .iter()
         .map(|term| match term {
             FilterTerm::Plain(needle) => common_plain_match(socket, label, needle),
             _ => false,
         })
         .collect::<Vec<_>>();
-    let owner_terms_present = options.terms.iter().any(|term| !owner_independent(term));
-    let owner_pid_constraint = owner_pid_constraint(&options.terms);
+    let owner_terms_present = terms.iter().any(|term| !owner_independent(term));
     let endpointless_ownership_unknown = owner_terms_present
         && (snapshot.evidence_gaps.iter().any(|gap| {
             gap.impact == crate::observation::EvidenceImpact::Ownership
@@ -215,7 +233,7 @@ pub(super) fn evaluate_side(
             socket,
             None,
             label,
-            &options.terms,
+            terms,
             &common_plain_matches,
             config,
             cache,
@@ -234,7 +252,7 @@ pub(super) fn evaluate_side(
             socket,
             Some(owner),
             label,
-            &options.terms,
+            terms,
             &common_plain_matches,
             config,
             cache,
@@ -543,16 +561,21 @@ const fn owner_independent(term: &FilterTerm) -> bool {
     )
 }
 
-pub(super) fn owner_pid_constraint(terms: &[FilterTerm]) -> OwnerPidConstraint {
+/// Exact owner predicates are conjunctive even when ownership is incomplete.
+fn owner_pid_constraint(terms: &[FilterTerm]) -> OwnerPidConstraint {
     let mut required = None;
+    let mut protected = None;
     for term in terms {
-        let FilterTerm::Pid(pid) = term else {
-            continue;
+        let conflict = match *term {
+            FilterTerm::Pid(pid) => required.replace(pid).is_some_and(|prev| prev != pid),
+            FilterTerm::Protected(value) => {
+                protected.replace(value).is_some_and(|prev| prev != value)
+            }
+            _ => false,
         };
-        if required.is_some_and(|required| required != *pid) {
+        if conflict {
             return OwnerPidConstraint::Impossible;
         }
-        required = Some(*pid);
     }
     required.map_or(OwnerPidConstraint::Any, OwnerPidConstraint::Exact)
 }

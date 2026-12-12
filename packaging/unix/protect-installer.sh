@@ -177,6 +177,7 @@ fi
 # unpacking/installing, and replace verify_checksum with a fail-closed verifier.
 awk -v q="'" '
 BEGIN {
+    links_patched = 0
     archive_patched = 0
     updater_patched = 0
     verify_patched = 0
@@ -298,10 +299,26 @@ END {
             continue
         }
 
+        # Both staged executables have passed archive verification. Keep both
+        # regular filenames and the cargo-dist receipt, even without hard links.
+        if (lines[i] == "    # Like the above, but no aliases") {
+            links_patched++
+            print "    # Share storage only for identical executables on a supporting filesystem."
+            print "    if [ -f \"$_install_temp/kick\" ] && [ ! -L \"$_install_temp/kick\" ] &&"
+            print "       [ -f \"$_install_temp/kickoutchi\" ] && [ ! -L \"$_install_temp/kickoutchi\" ] &&"
+            print "       check_cmd cmp && cmp -s \"$_install_temp/kickoutchi\" \"$_install_temp/kick\" &&"
+            print "       ln \"$_install_temp/kickoutchi\" \"$_install_temp/.kick-link\" 2>/dev/null; then"
+            print "        ensure mv -f \"$_install_temp/.kick-link\" \"$_install_temp/kick\""
+            print "    fi"
+        }
         print lines[i]
         i++
     }
 
+    if (links_patched != 1) {
+        print "error: unexpected cargo-dist Unix binary staging template" > "/dev/stderr"
+        exit 1
+    }
     if (archive_patched != 1 || updater_patched != 1 || verify_patched != 1) {
         printf "error: unexpected cargo-dist Unix template (archive=%d, updater=%d, verify=%d)\n", archive_patched, updater_patched, verify_patched > "/dev/stderr"
         exit 1

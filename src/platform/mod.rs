@@ -27,6 +27,18 @@ pub(crate) use native::{
     collect_process_context, collect_related_process_hints, process_start_time_marker,
 };
 
+/// One reader per batch snapshot. Only Linux shares the child enumeration.
+pub(crate) fn batch_context_reader() -> impl FnMut(u32) -> crate::model::ProcessContext {
+    #[cfg(target_os = "linux")]
+    {
+        linux::batch_context_reader()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        collect_process_context
+    }
+}
+
 /// The original path of a process's executable when the file was deleted or
 /// replaced after the process started. Only Linux can tell; other platforms
 /// return `None`.

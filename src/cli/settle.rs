@@ -33,6 +33,8 @@ pub(super) enum PortsStatus {
     /// Confirmed ports were not seen, but the snapshot had socket-set gaps or
     /// raced so disappearance could not be proven.
     Unconfirmed,
+    /// At least one confirmed port was seen, but the missing subset is uncertain.
+    PartiallyVerified,
     StillVisible,
     RefreshFailed(String),
 }
@@ -46,11 +48,19 @@ pub(super) struct SettleReport {
     pub(super) unknown: Vec<(u32, String)>,
     pub(super) ports: PortsStatus,
     /// The confirmed ports seen on the last poll when `ports` is
-    /// `StillVisible`; empty otherwise.
+    /// `StillVisible` or `PartiallyVerified`; empty otherwise.
     pub(super) visible_ports: Vec<KillTargetPort>,
     /// Surviving identities verified as still owning at least one visible
     /// listening TCP or bound UDP socket in the last usable snapshot.
     pub(super) survivors_with_visible_ports: Vec<u32>,
+}
+
+impl SettleReport {
+    pub(super) fn survivor_owns_port(&self, pid: u32) -> bool {
+        self.survivors_with_visible_ports
+            .binary_search(&pid)
+            .is_ok()
+    }
 }
 
 /// The reads the settle loop performs. Tests inject all three.
@@ -124,7 +134,13 @@ pub(super) fn settle(
                     survivors_with_visible_ports =
                         surviving_identities_owning_visible_port(&pending, &snapshot);
                     if !visible_ports.is_empty() {
-                        ports_status = PortsStatus::StillVisible;
+                        ports_status = if visible_ports.len() < ports.len()
+                            && !snapshot.socket_set_diff_safe()
+                        {
+                            PortsStatus::PartiallyVerified
+                        } else {
+                            PortsStatus::StillVisible
+                        };
                         ports_settled = false;
                     } else if snapshot.socket_set_diff_safe() {
                         ports_status = PortsStatus::Cleared;
@@ -287,10 +303,7 @@ pub(super) fn single_report_lines(
                 target.platform,
                 mode,
                 &[target.pid],
-                report
-                    .survivors_with_visible_ports
-                    .binary_search(&target.pid)
-                    .is_ok(),
+                report.survivor_owns_port(target.pid),
             ),
         ));
     }
@@ -354,6 +367,9 @@ pub(super) fn ports_line(status: &PortsStatus) -> Option<String> {
         PortsStatus::Cleared => Some("confirmed target ports are no longer visible".to_owned()),
         PortsStatus::Unconfirmed => Some(
             "warning: confirmed target ports were not visible, but the post-kill snapshot was incomplete; refresh manually to verify they closed".to_owned(),
+        ),
+        PortsStatus::PartiallyVerified => Some(
+            "warning: some confirmed ports are still visible. The snapshot was incomplete, so the remaining ports could not be verified".to_owned(),
         ),
         PortsStatus::StillVisible => Some(
             "warning: one or more confirmed ports are still visible after termination; another process may own them or shutdown may still be completing".to_owned(),

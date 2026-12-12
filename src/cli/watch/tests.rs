@@ -423,7 +423,7 @@ fn options(duration: Duration) -> WatchOptions {
         address: None,
         scope_id: None,
         port: Some(65_535),
-        terms: Vec::new(),
+        filter: Vec::new().into(),
         filter_active: true,
         matched_only: false,
         interval: WATCH_INTERVAL_MIN,
@@ -433,10 +433,13 @@ fn options(duration: Duration) -> WatchOptions {
 }
 
 fn filtered_options(text: &str) -> WatchOptions {
-    let mut filter = options(Duration::from_millis(100));
-    filter.port = None;
-    filter.terms = crate::query::parse_filter_text(text, QueryCapabilities::WATCH).unwrap();
-    filter
+    WatchOptions {
+        port: None,
+        filter: crate::query::parse_filter_text(text, QueryCapabilities::WATCH)
+            .unwrap()
+            .into(),
+        ..options(Duration::from_millis(100))
+    }
 }
 
 fn owned_snapshot(pid: u32, name: Option<&str>, metadata: MetadataCompleteness) -> NetworkSnapshot {
@@ -1440,10 +1443,7 @@ fn unverified_owner_pid_plain_search_matches_without_metadata() {
         OwnerCompleteness::partial([EvidenceGapCode::ProcessIdentityUnavailable]).unwrap();
     snapshot.owner_completeness = snapshot.sockets[0].owner_completeness.clone();
     snapshot.completeness = SnapshotCompleteness::Partial;
-    let terms = crate::query::parse_filter_text("4242", QueryCapabilities::WATCH).unwrap();
-    let mut filter = options(Duration::from_millis(100));
-    filter.port = None;
-    filter.terms = terms;
+    let filter = filtered_options("4242");
 
     assert_eq!(
         evaluate_side(
@@ -1470,14 +1470,7 @@ fn partial_ownership_cannot_override_a_false_endpoint_term() {
     } else {
         1
     };
-    let terms = crate::query::parse_filter_text(
-        &format!("port:{impossible_port}"),
-        QueryCapabilities::WATCH,
-    )
-    .unwrap();
-    let mut filter = options(Duration::from_millis(100));
-    filter.port = None;
-    filter.terms = terms;
+    let filter = filtered_options(&format!("port:{impossible_port}"));
 
     assert_eq!(
         evaluate_side(
@@ -1489,6 +1482,30 @@ fn partial_ownership_cannot_override_a_false_endpoint_term() {
         ),
         Truth::False
     );
+}
+
+#[test]
+fn contradictory_owner_terms_cannot_match_even_with_missing_owners() {
+    let mut snapshot = snapshot();
+    snapshot.sockets[0].owner_completeness =
+        OwnerCompleteness::partial([EvidenceGapCode::OwnerAttributionIncomplete]).unwrap();
+    for (text, expected) in [
+        ("pid:41 pid:42", Truth::False),
+        ("protected:true protected:false", Truth::False),
+        ("pid:41 pid:41", Truth::Unknown),
+    ] {
+        assert_eq!(
+            evaluate_side(
+                &snapshot,
+                &snapshot.sockets[0],
+                &filtered_options(text),
+                &Config::default(),
+                &mut FilterCache::default()
+            ),
+            expected,
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1505,10 +1522,7 @@ fn global_ownership_gap_makes_owner_dependent_miss_indeterminate() {
         None,
         "an owner could not be attributed to an endpoint",
     ));
-    let mut filter = options(Duration::from_millis(100));
-    filter.port = None;
-    filter.terms =
-        crate::query::parse_filter_text("pid:4294967295", QueryCapabilities::WATCH).unwrap();
+    let filter = filtered_options("pid:4294967295");
 
     assert_eq!(
         evaluate_side(
@@ -1521,11 +1535,7 @@ fn global_ownership_gap_makes_owner_dependent_miss_indeterminate() {
         Truth::Unknown
     );
 
-    filter.terms = crate::query::parse_filter_text(
-        &format!("port:{}", snapshot.sockets[0].local_endpoint.port),
-        QueryCapabilities::WATCH,
-    )
-    .unwrap();
+    let filter = filtered_options(&format!("port:{}", snapshot.sockets[0].local_endpoint.port));
     assert_eq!(
         evaluate_side(
             &snapshot,
@@ -1591,7 +1601,7 @@ fn pid_scoped_ownership_gap_is_indeterminate_and_emitted_for_hidden_owner() {
         },
         event,
         FilterResult::Indeterminate,
-        &filter.terms,
+        filter.filter.owner_pid,
         &Config::default(),
         None,
         Some(&gap_index),
@@ -1651,7 +1661,7 @@ fn omitted_ownership_gap_keeps_pid_filter_indeterminate_and_counts_the_gap() {
         },
         event,
         FilterResult::Indeterminate,
-        &filter.terms,
+        filter.filter.owner_pid,
         &Config::default(),
         None,
         Some(&gap_index),
@@ -1672,10 +1682,7 @@ fn complete_ownerless_socket_matches_protected_false() {
     snapshot.sockets[0].owner_completeness = OwnerCompleteness::Complete;
     snapshot.owner_completeness = OwnerCompleteness::Complete;
     snapshot.completeness = SnapshotCompleteness::Complete;
-    let mut filter = options(Duration::from_millis(100));
-    filter.port = None;
-    filter.terms =
-        crate::query::parse_filter_text("protected:false", QueryCapabilities::WATCH).unwrap();
+    let filter = filtered_options("protected:false");
 
     assert_eq!(
         evaluate_side(
@@ -1687,8 +1694,7 @@ fn complete_ownerless_socket_matches_protected_false() {
         ),
         Truth::True
     );
-    filter.terms =
-        crate::query::parse_filter_text("protected:true", QueryCapabilities::WATCH).unwrap();
+    let filter = filtered_options("protected:true");
     assert_eq!(
         evaluate_side(
             &snapshot,
@@ -1726,10 +1732,7 @@ fn protection_filters_use_an_available_name_despite_unrelated_metadata_gaps() {
     let config = Config::default();
 
     let evaluate = |socket_index: usize, text: &str| {
-        let mut filter = options(Duration::from_millis(100));
-        filter.port = None;
-        filter.terms = crate::query::parse_filter_text(text, QueryCapabilities::WATCH)
-            .expect("protection filter is valid");
+        let filter = filtered_options(text);
         evaluate_side(
             &snapshot,
             &snapshot.sockets[socket_index],
@@ -1767,9 +1770,7 @@ fn macos_protection_filters_recognize_the_executable_with_or_without_a_name() {
             ("protected:false", Truth::False),
             ("protected", Truth::True),
         ] {
-            let mut filter = options(Duration::from_millis(100));
-            filter.port = None;
-            filter.terms = crate::query::parse_filter_text(text, QueryCapabilities::WATCH).unwrap();
+            let filter = filtered_options(text);
             assert_eq!(
                 evaluate_side(
                     &snapshot,
@@ -1813,10 +1814,11 @@ fn filter_result_order_crosses_batch_boundaries_without_retaining_the_group() {
         OwnerCompleteness::partial([EvidenceGapCode::OwnerAttributionIncomplete]).unwrap();
     snapshot.completeness = SnapshotCompleteness::Partial;
 
-    let mut filter = options(Duration::from_secs(1));
-    filter.json = false;
-    filter.port = None;
-    filter.terms = crate::query::parse_filter_text("pid:100", QueryCapabilities::WATCH).unwrap();
+    let filter = WatchOptions {
+        json: false,
+        duration: Some(Duration::from_secs(1)),
+        ..filtered_options("pid:100")
+    };
     let events = super::WatchEventIter::Baseline(baseline_events(&snapshot).unwrap());
     let mut runtime = FakeRuntime::new(Vec::new());
     let mut output = BufferedTrackingWriter::default();
@@ -1890,10 +1892,11 @@ fn filtering_uses_the_uncancelled_owner_beyond_the_public_owner_limit() {
     previous.sockets = vec![hidden_101, hidden_100.clone()];
     let mut current = previous.clone();
     current.sockets = vec![hidden_100];
-    let mut filter = options(Duration::from_secs(1));
-    filter.json = false;
-    filter.port = None;
-    filter.terms = crate::query::parse_filter_text("pid:101", QueryCapabilities::WATCH).unwrap();
+    let filter = WatchOptions {
+        json: false,
+        duration: Some(Duration::from_secs(1)),
+        ..filtered_options("pid:101")
+    };
     let mut runtime = FakeRuntime::new(Vec::new());
     let mut output = Vec::new();
     let mut diagnostics = Vec::new();
@@ -2085,7 +2088,7 @@ fn endpoint_event_shapes_pin_previous_and_current_sides() {
             observation,
             event,
             FilterResult::Matched,
-            &[],
+            OwnerPidConstraint::Any,
             &Config::default(),
             Some(&GapIndex::new(&previous)),
             Some(&GapIndex::new(&current)),

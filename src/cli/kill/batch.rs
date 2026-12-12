@@ -68,6 +68,8 @@ type Delivery<Handle> = (Vec<TargetOutcome>, Vec<(usize, Handle)>);
 /// The reads, prompt, and delivery a batch performs. Tests inject all of them.
 pub(super) struct BatchIo<'a, Handle> {
     pub(super) context: &'a mut dyn FnMut(u32) -> ProcessContext,
+    /// A separate reader keeps the planning pass's child index out of delivery.
+    pub(super) fresh_context: &'a mut dyn FnMut(u32) -> ProcessContext,
     /// Show the prompt text and return the typed answer.
     pub(super) prompt: &'a mut dyn FnMut(&str) -> io::Result<String>,
     pub(super) fresh_snapshot: &'a mut dyn FnMut() -> Result<NetworkSnapshot, CollectorError>,
@@ -86,7 +88,8 @@ pub(in crate::cli) fn run_batch_kill(
         config,
         snapshot,
         BatchIo {
-            context: &mut platform::collect_process_context,
+            context: &mut platform::batch_context_reader(),
+            fresh_context: &mut platform::batch_context_reader(),
             prompt: &mut prompt_line,
             fresh_snapshot: &mut || collector::collect_snapshot(MetadataProfile::Display),
             prepare: &mut process::prepare_termination,
@@ -220,8 +223,12 @@ fn deliver<Handle>(
     for (index, handle) in &handles {
         let planned = &planned[*index];
         let mut revalidate = |args: &KillArgs, confirmed: &KillTarget| {
-            revalidate_single_cli_target(args, config, confirmed, &mut io.context, &mut || {
-                match args.selector {
+            revalidate_single_cli_target(
+                args,
+                config,
+                confirmed,
+                &mut io.fresh_context,
+                &mut || match args.selector {
                     KillSelector::Pid(pid) => {
                         collector::kill_ports_from_snapshot(&fresh, Some(pid), None)
                     }
@@ -231,8 +238,8 @@ fn deliver<Handle>(
                     KillSelector::VerifiedPortOwner { port, pid } => {
                         collector::kill_ports_for_verified_port_owner(&fresh, port, pid)
                     }
-                }
-            })
+                },
+            )
         };
         // Every selector that named this process must still hold, not only the
         // first: the confirmation covered all of them. A refusal is reported
@@ -456,6 +463,11 @@ fn summary_ports_text(ports: usize, settled: &settle::SettleReport) -> String {
         settle::PortsStatus::Unconfirmed => {
             "confirmed ports not verified (incomplete snapshot)".to_owned()
         }
+        settle::PortsStatus::PartiallyVerified => format!(
+            "{} of {ports} confirmed port(s) still visible, {} unverified (incomplete snapshot)",
+            settled.visible_ports.len(),
+            ports - settled.visible_ports.len()
+        ),
         settle::PortsStatus::StillVisible => format!(
             "{} of {ports} confirmed port(s) no longer visible",
             ports.saturating_sub(settled.visible_ports.len())
@@ -466,7 +478,7 @@ fn summary_ports_text(ports: usize, settled: &settle::SettleReport) -> String {
 
 fn summary_ports_detail(settled: &settle::SettleReport) -> Option<String> {
     match &settled.ports {
-        settle::PortsStatus::StillVisible => Some(format!(
+        settle::PortsStatus::StillVisible | settle::PortsStatus::PartiallyVerified => Some(format!(
             "  still visible: {}; another process may own them or shutdown may still be completing",
             sanitize(
                 &settled
@@ -487,7 +499,7 @@ fn summary_ports_detail(settled: &settle::SettleReport) -> Option<String> {
     }
 }
 
-/// One summary line, then one line per kind of problem.
+/// One summary line, then details for each failure or surviving process.
 fn summary_lines(summary: &Summary<'_>) -> Vec<String> {
     let Summary {
         mode,
@@ -538,19 +550,13 @@ fn summary_lines(summary: &Summary<'_>) -> Vec<String> {
         }
         lines.push(line);
     }
-    if !settled.running.is_empty() {
-        // Whether a survivor still owns one of the visible ports is unknown
-        // here, so suggest the retry that also works without a port.
-        let hint = settle::sigkill_retry_hint(platform, mode, &settled.running, false);
+    for &pid in &settled.running {
+        let owns_port = settled.survivor_owns_port(pid);
+        let hint = settle::sigkill_retry_hint(platform, mode, &[pid], owns_port);
         lines.push(format!(
             "  still running {} after {delivery}: {}{hint}",
             settle::settle_window_text(),
-            settled
-                .running
-                .iter()
-                .map(|pid| label(*pid))
-                .collect::<Vec<_>>()
-                .join(", "),
+            label(pid),
         ));
     }
     for (pid, error) in &settled.unknown {

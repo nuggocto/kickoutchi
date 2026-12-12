@@ -15,8 +15,9 @@ use crate::model::{Platform, PortEntryView};
 use crate::observation::ProcessIdentity;
 use crate::protection::is_protected_by_names;
 use crate::tree::{
-    MAX_TREE_PROCESSES, ProcessTreeNode, ProcessTreeTarget, TreePlanError, TreeProcessInfo,
-    plan_process_tree,
+    MAX_TREE_PROCESSES, PROCESS_TREE_INDEX_MAX, ProcessTreeIndex, ProcessTreeNode,
+    ProcessTreeTarget, TreePlanError, TreeProcessInfo, plan_process_tree_with_index,
+    preflight_outcome,
 };
 
 /// Display caps. The walk itself is bounded elsewhere (the tree builder caps at
@@ -58,45 +59,47 @@ fn index_by_pid(snapshot: &[TreeProcessInfo]) -> PidIndex<'_> {
     index
 }
 
-pub(crate) fn command_line_scope_identities(
-    target_pid: u32,
-    snapshot: &[TreeProcessInfo],
-) -> Vec<ProcessIdentity> {
-    let index = index_by_pid(snapshot);
-    let Some(target) = index.get(&target_pid).copied() else {
-        return Vec::new();
-    };
-    let mut processes = vec![target];
-    processes.extend(capped_ancestors(target, &index).0);
-    let mut identities = processes
-        .into_iter()
-        .filter_map(process_identity)
-        .collect::<Vec<_>>();
-    identities.sort_unstable();
-    identities.dedup();
-    identities
-}
-
-pub(crate) struct InspectScope {
+pub(crate) struct InspectScope<'a> {
+    index: PidIndex<'a>,
+    command_line_identities: Vec<ProcessIdentity>,
     port_identities: BTreeSet<ProcessIdentity>,
     tree: Result<ProcessTreeTarget, TreePlanError>,
 }
 
-impl InspectScope {
+impl InspectScope<'_> {
+    pub(crate) fn command_line_identities(&self) -> &[ProcessIdentity] {
+        &self.command_line_identities
+    }
+
     pub(crate) fn port_identities(&self) -> &BTreeSet<ProcessIdentity> {
         &self.port_identities
     }
 }
 
-pub(crate) fn build_scope(
+pub(crate) fn build_scope<'a>(
     target_pid: u32,
-    snapshot: &[TreeProcessInfo],
+    snapshot: &'a [TreeProcessInfo],
     platform: Platform,
     protected_names: &[String],
-) -> InspectScope {
-    let index = index_by_pid(snapshot);
+) -> InspectScope<'a> {
+    let (index, tree) = match ProcessTreeIndex::new(snapshot, PROCESS_TREE_INDEX_MAX) {
+        Ok(index) => {
+            let tree = plan_process_tree_with_index(
+                target_pid,
+                &index,
+                protected_names,
+                platform,
+                MAX_TREE_PROCESSES,
+            );
+            (index.into_by_pid(), tree)
+        }
+        // Keep the read-only report available even when the tree would exceed its limit.
+        Err(error) => (index_by_pid(snapshot), Err(error)),
+    };
     let Some(target) = index.get(&target_pid).copied() else {
         return InspectScope {
+            index,
+            command_line_identities: Vec::new(),
             port_identities: BTreeSet::new(),
             tree: Err(TreePlanError::RootMissing),
         };
@@ -108,18 +111,16 @@ pub(crate) fn build_scope(
             .into_iter()
             .map(|info| info.pid),
     );
+    let command_line_identities = pids
+        .iter()
+        .filter_map(|pid| index.get(pid).copied())
+        .filter_map(process_identity)
+        .collect();
     pids.extend(
         capped_siblings(target, snapshot)
             .0
             .into_iter()
             .map(|info| info.pid),
-    );
-    let tree = plan_process_tree(
-        target_pid,
-        snapshot,
-        protected_names,
-        platform,
-        MAX_TREE_PROCESSES,
     );
     if let Ok(tree) = &tree {
         pids.extend(
@@ -140,6 +141,8 @@ pub(crate) fn build_scope(
         .filter_map(process_identity)
         .collect();
     InspectScope {
+        index,
+        command_line_identities,
         port_identities,
         tree,
     }
@@ -186,20 +189,20 @@ pub(crate) fn render_family_report_with_scope<CommandLine>(
     entries: &[PortEntryView<'_>],
     protected_names: &[String],
     platform: Platform,
-    scope: &InspectScope,
+    scope: &InspectScope<'_>,
     deleted_executables: &HashMap<u32, PathBuf>,
     mut command_line: CommandLine,
 ) -> Result<String, InspectError>
 where
     CommandLine: FnMut(u32) -> Option<String>,
 {
-    let index = index_by_pid(snapshot);
+    let index = &scope.index;
     let target = index
         .get(&target_pid)
         .copied()
         .ok_or(InspectError::TargetMissing)?;
 
-    let ports_by_pid = ports_by_pid(entries, snapshot);
+    let ports_by_pid = ports_by_pid(entries, index);
     let mut out = String::new();
 
     render_target(
@@ -210,34 +213,40 @@ where
         platform,
         &mut command_line,
     );
-    render_target_clues(&mut out, target, &index, deleted_executables, platform);
+    render_target_clues(&mut out, target, index, deleted_executables, platform);
     render_ancestors(
         &mut out,
         target,
-        &index,
+        index,
         protected_names,
         platform,
         &mut command_line,
     );
     render_siblings(&mut out, target, snapshot, protected_names, platform);
-    let tree_pids = render_tree(&mut out, target_pid, &ports_by_pid, &scope.tree);
-    let members_outside_tree = render_group(
+    render_tree(&mut out, target_pid, &ports_by_pid, &scope.tree);
+    let suggest_group = render_group(
         &mut out,
         target,
         snapshot,
-        &tree_pids,
+        scope.tree.as_ref().ok().filter(|tree| !tree.truncated()),
         protected_names,
         platform,
     );
 
-    render_other_deleted_executables(&mut out, target_pid, &index, deleted_executables);
+    render_other_deleted_executables(&mut out, target_pid, index, deleted_executables);
 
-    let _ = write!(
-        out,
-        "\nTo terminate this tree: kick kill --pid {target_pid} --tree\n",
-    );
+    if scope
+        .tree
+        .as_ref()
+        .is_ok_and(|tree| preflight_outcome(tree).is_ok())
+    {
+        let _ = write!(
+            out,
+            "\nTo terminate this tree: kick kill --pid {target_pid} --tree\n",
+        );
+    }
     // Suggest group scope only when it reaches members outside the tree.
-    if members_outside_tree > 0 {
+    if suggest_group {
         let _ = writeln!(
             out,
             "To terminate the whole group instead: kick kill --pid {target_pid} --group",
@@ -416,13 +425,13 @@ fn render_siblings(
     let _ = writeln!(out, "Siblings (same parent): {shown}{suffix}");
 }
 
-/// Render the descendant tree and return its PIDs for group-membership marking.
+/// Render the bounded descendant preview.
 fn render_tree(
     out: &mut String,
     target_pid: u32,
     ports_by_pid: &HashMap<u32, Vec<String>>,
     preview: &Result<ProcessTreeTarget, TreePlanError>,
-) -> Vec<u32> {
+) {
     let preview = match preview {
         Ok(preview) => preview,
         // The target row was found by the caller, so only a racing exit lands
@@ -430,14 +439,14 @@ fn render_tree(
         // whole report.
         Err(TreePlanError::RootMissing) => {
             let _ = writeln!(out, "Tree: only PID {target_pid} (already exiting?)");
-            return vec![target_pid];
+            return;
         }
         Err(TreePlanError::SnapshotLimitExceeded { limit }) => {
             let _ = writeln!(
                 out,
                 "Tree: unavailable (process index exceeds {limit} PIDs)"
             );
-            return vec![target_pid];
+            return;
         }
     };
 
@@ -460,12 +469,6 @@ fn render_tree(
     if preview.len() > TREE_DISPLAY_MAX {
         let _ = writeln!(out, "  ... and {} more", preview.len() - TREE_DISPLAY_MAX);
     }
-
-    preview
-        .preview_nodes(preview.len())
-        .iter()
-        .map(|node| node.pid)
-        .collect()
 }
 
 fn ordered_tree_nodes(nodes: &[ProcessTreeNode], max: usize) -> Vec<&ProcessTreeNode> {
@@ -501,41 +504,46 @@ fn ordered_tree_nodes(nodes: &[ProcessTreeNode], max: usize) -> Vec<&ProcessTree
     ordered
 }
 
-/// Render the process-group section and return how many members sit outside
-/// the descendant tree, so the footer can decide whether the group-kill hint
-/// is worth printing.
+/// Only a complete tree can establish that a group member is outside it.
+/// Return whether a group hint would add coverage and pass preflight.
 fn render_group(
     out: &mut String,
     target: &TreeProcessInfo,
     snapshot: &[TreeProcessInfo],
-    tree_pids: &[u32],
+    complete_tree: Option<&ProcessTreeTarget>,
     protected_names: &[String],
     platform: Platform,
-) -> usize {
+) -> bool {
     if platform == Platform::Windows {
-        return 0;
+        return false;
     }
     let Some(group) = target.process_group else {
-        return 0;
+        return false;
     };
-    let tree_pids = tree_pids.iter().copied().collect::<HashSet<_>>();
     let (members, shown) = capped_group_members(group, snapshot);
-
-    // Mark group members that tree scope would leave alive.
-    let outside_count = members
-        .iter()
-        .filter(|info| !tree_pids.contains(&info.pid))
-        .count();
+    let tree_pids = complete_tree.map(|tree| {
+        tree.preview_nodes(tree.len())
+            .iter()
+            .map(|node| node.pid)
+            .collect::<HashSet<_>>()
+    });
+    let outside = |pid| tree_pids.as_ref().is_some_and(|pids| !pids.contains(&pid));
+    let outside_count = members.iter().filter(|member| outside(member.pid)).count();
+    let coverage = if tree_pids.is_some() {
+        format!("{outside_count} outside the tree")
+    } else {
+        "tree coverage unknown".to_owned()
+    };
     let _ = writeln!(
         out,
-        "Process group {group} ({} members, {outside_count} outside the tree):",
-        members.len(),
+        "Process group {group} ({} members, {coverage}):",
+        members.len()
     );
     for member in &members[..shown] {
-        let marker = if tree_pids.contains(&member.pid) {
-            ""
-        } else {
+        let marker = if outside(member.pid) {
             " — outside the tree"
+        } else {
+            ""
         };
         let _ = writeln!(
             out,
@@ -546,7 +554,18 @@ fn render_group(
     if members.len() > shown {
         let _ = writeln!(out, "  ... and {} more", members.len() - shown);
     }
-    outside_count
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if outside_count > 0 {
+        return crate::tree::plan_process_group(
+            target.pid,
+            snapshot,
+            protected_names,
+            platform,
+            crate::tree::MAX_GROUP_PROCESSES,
+        )
+        .is_ok_and(|group| preflight_outcome(group.members()).is_ok());
+    }
+    false
 }
 
 /// Ancestors of `target` capped for display: `(shown, total)`, nearest first.
@@ -625,20 +644,13 @@ fn ancestor_chain<'snapshot>(
     chain
 }
 
-fn ports_by_pid(
-    entries: &[PortEntryView<'_>],
-    snapshot: &[TreeProcessInfo],
-) -> HashMap<u32, Vec<String>> {
-    let identities = snapshot
-        .iter()
-        .filter_map(process_identity)
-        .collect::<BTreeSet<_>>();
+fn ports_by_pid(entries: &[PortEntryView<'_>], index: &PidIndex<'_>) -> HashMap<u32, Vec<String>> {
     let mut ports: HashMap<u32, Vec<String>> = HashMap::new();
     for entry in entries {
         let Some(identity) = entry.process_identity else {
             continue;
         };
-        if !identities.contains(&identity) {
+        if index.get(&identity.pid).copied().and_then(process_identity) != Some(identity) {
             continue;
         }
         ports.entry(identity.pid).or_default().push(format!(
@@ -882,7 +894,44 @@ mod tests {
         assert!(!report.contains("PID 401 (worker) — outside"), "{report}");
         // Members outside the tree are exactly what a tree kill would leave
         // alive, so the footer must offer the group command too.
+        #[cfg(unix)]
         assert!(report.contains("kick kill --pid 400 --group"), "{report}");
+    }
+
+    #[test]
+    fn inspect_only_recommends_eligible_scopes_with_known_coverage() {
+        assert!(!render(1).contains("kick kill"));
+        let mut snapshot = vec![info(10_000, None, "root", 10_000)];
+        snapshot.extend((10_001..=10_256).map(|pid| info(pid, Some(10_000), "worker", 10_000)));
+        let report = |rows: &[TreeProcessInfo]| {
+            render_family_report(10_000, rows, &[], &[], Platform::Linux, |_| None).unwrap()
+        };
+        let complete = report(&snapshot[..256]);
+        assert!(complete.contains("0 outside the tree"));
+        let capped = report(&snapshot);
+        assert!(capped.contains("tree coverage unknown"));
+        assert!(!capped.contains("outside the tree"));
+        assert!(!capped.contains("kick kill"));
+    }
+
+    #[test]
+    fn protected_members_block_only_the_affected_scope_hint() {
+        let snapshot = family_snapshot();
+        let report = |name: &str| {
+            render_family_report(
+                400,
+                &snapshot,
+                &[],
+                &[name.to_owned()],
+                Platform::Linux,
+                |_| None,
+            )
+            .unwrap()
+        };
+        let protected_peer = report("watchman");
+        assert!(protected_peer.contains("--tree"));
+        assert!(!protected_peer.contains("--group"));
+        assert!(!report("worker").contains("kick kill"));
     }
 
     #[test]
