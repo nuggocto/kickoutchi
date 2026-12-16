@@ -40,7 +40,7 @@ brew install nuggocto/tap/kickoutchi
 yay -S kickoutchi-bin
 
 # Cargo, from Git
-cargo install --locked --git https://github.com/nuggocto/kickoutchi
+cargo install --locked --git https://github.com/nuggocto/kickoutchi kickoutchi
 
 # Nix (Linux only)
 nix run github:nuggocto/kickoutchi
@@ -108,7 +108,7 @@ yay -Syu
 nix profile upgrade kickoutchi
 
 # Cargo, from Git
-cargo install --force --locked --git https://github.com/nuggocto/kickoutchi
+cargo install --force --locked --git https://github.com/nuggocto/kickoutchi kickoutchi
 ```
 
 ```powershell
@@ -167,10 +167,10 @@ matched any of the requested ports.
 The table refreshes every `refresh_interval_seconds` (3 by default), or at the
 rate you pass with `--refresh-interval SECONDS`.
 
-On Linux and macOS, closing the terminal window ends the TUI at once, by
-`SIGHUP`, unless it was started with `SIGHUP` ignored (for example under
-`nohup`). `SIGTERM`, as sent at shutdown, restores the terminal first and then
-ends it.
+On Linux and macOS, the TUI exits when its controlling terminal sends
+`SIGHUP`, even if the launcher ignored or blocked that signal. A termination
+in progress finishes cleanup first. On `SIGTERM`, Kickoutchi restores the
+terminal before exiting.
 
 Row colors tell you what you can act on:
 
