@@ -77,13 +77,19 @@ fn run_list_snapshot_buffered(
         view.with_label(label)
     };
     let sort_mode = args.sort.unwrap_or(config.default_sort);
-    let diagnostic_port =
-        requested_diagnostic_port(args.port, args.filter.as_deref().unwrap_or_default());
+    // Command-line hints only make sense for one unambiguous port.
+    let diagnostic_port = match args.port.as_slice() {
+        ports if ports.iter().all(|port| Some(port) == ports.first()) => requested_diagnostic_port(
+            args.port.first().copied(),
+            args.filter.as_deref().unwrap_or_default(),
+        ),
+        _ => None,
+    };
     let result = match query::query_view_indices_by(
         descriptors.len(),
         view_at,
         QueryOptions {
-            port: args.port,
+            ports: &args.port,
             process: args.process.as_deref(),
             filter_text: args.filter.as_deref().unwrap_or_default(),
             sort_mode,
@@ -252,7 +258,7 @@ mod tests {
 
     fn args(json: bool) -> ListArgs {
         ListArgs {
-            port: None,
+            port: Vec::new(),
             process: None,
             filter: None,
             sort: Some(SortMode::Port),
@@ -298,6 +304,34 @@ mod tests {
         assert_eq!(reason, ExitReason::Success);
         assert_eq!(ports, [3000, 5000]);
         assert!(output.ends_with(b"\n"));
+    }
+
+    #[test]
+    fn batch_ports_filter_one_snapshot_without_duplicates() {
+        let rows = [5000, 4000, 3000].map(crate::cli::test_support::entry);
+        let mut options = args(true);
+        options.port = vec![5000, 3000, 5000, 6000];
+        let mut output = Vec::new();
+        for (filter, expected, reason) in [
+            (None, vec![3000, 5000], ExitReason::Success),
+            (Some("port:5000"), vec![5000], ExitReason::Success),
+            (Some("port:4000"), vec![], ExitReason::NoMatch),
+        ] {
+            output.clear();
+            options.filter = filter.map(str::to_owned);
+            assert_eq!(
+                run_list_with_writer(&options, &Config::default(), &rows, &mut output),
+                reason
+            );
+            let result: Vec<serde_json::Value> = serde_json::from_slice(&output).unwrap();
+            assert_eq!(
+                result
+                    .iter()
+                    .map(|row| row["local_port"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

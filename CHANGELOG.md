@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-16
+
+### Added
+
+- `kick list --port 3000,5173 --port 8080` checks several ports in one scan.
+  A row matching multiple selectors appears once. Other filters still apply,
+  and exit code 3 means no rows matched.
+
+### Fixed
+
+- On Linux and macOS, the interactive TUI restores default hangup handling
+  even if its launcher ignored or blocked `SIGHUP`. Closing the controlling
+  terminal could otherwise leave it running at full CPU. New Linux tests
+  cover terminal closure and idle CPU usage.
+- Termination reports show the measured time spent checking for exit.
+  The TUI explains that partial visibility can affect ownership or process
+  details.
+
+### Changed
+
+- The Unix release installer shares one executable between `kick` and
+  `kickoutchi` on filesystems supporting hard links. Both command names remain
+  available when linking fails.
+- Updated Serde to 1.0.230 in the application and fuzz workspaces. Shared
+  process fixtures now cover all three platforms.
+
 ## [1.7.4] - 2026-12-12
 
 ### Security
@@ -2053,7 +2079,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `tracing` diagnostics routed to stderr only, never the TUI surface.
 - Unit tests for the quit predicate, including the key-release edge case.
 
-[Unreleased]: https://github.com/nuggocto/kickoutchi/compare/v1.7.4...HEAD
+[Unreleased]: https://github.com/nuggocto/kickoutchi/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/nuggocto/kickoutchi/compare/v1.7.4...v1.8.0
 [1.7.4]: https://github.com/nuggocto/kickoutchi/compare/v1.7.3...v1.7.4
 [1.7.3]: https://github.com/nuggocto/kickoutchi/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/nuggocto/kickoutchi/compare/v1.7.1...v1.7.2

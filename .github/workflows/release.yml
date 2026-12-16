@@ -256,7 +256,7 @@ jobs:
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
       - name: Embed release checksums in the Unix installer
         shell: bash
-        run: ./packaging/unix/protect-installer.sh --distrib target/distrib
+        run: ./packaging/unix/protect-installer.sh --canonical-alias --distrib target/distrib
       - name: Embed release checksums in the Windows installer
         shell: pwsh
         run: ./packaging/windows/protect-installer.ps1 -Distrib target/distrib

@@ -784,7 +784,7 @@ fn process_marker_key(marker: ProcessStartMarker) -> (u8, u64, u32) {
 fn compare_owner_observation(left: &OwnerObservation, right: &OwnerObservation) -> Ordering {
     owner_kind_key(left)
         .cmp(&owner_kind_key(right))
-        .then_with(|| owner_pid(left).cmp(&owner_pid(right)))
+        .then_with(|| left.pid().cmp(&right.pid()))
         .then_with(|| match (left, right) {
             (OwnerObservation::Verified(left), OwnerObservation::Verified(right)) => {
                 compare_process_marker(left.start_marker, right.start_marker)
@@ -798,13 +798,6 @@ fn owner_kind_key(owner: &OwnerObservation) -> u8 {
     match owner {
         OwnerObservation::Verified(_) => 0,
         OwnerObservation::UnverifiedPid { .. } => 1,
-    }
-}
-
-fn owner_pid(owner: &OwnerObservation) -> u32 {
-    match owner {
-        OwnerObservation::Verified(identity) => identity.pid,
-        OwnerObservation::UnverifiedPid { pid, .. } => *pid,
     }
 }
 

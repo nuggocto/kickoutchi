@@ -343,7 +343,9 @@ fn permission_text(entry: PortEntryView<'_>) -> &'static str {
         (PermissionStatus::Partial, None) => {
             "owner hidden: the owning process could not be read (usually another user's; try sudo)"
         }
-        (PermissionStatus::Partial, Some(_)) => "partial: some process details could not be read",
+        (PermissionStatus::Partial, Some(_)) => {
+            "partial: socket ownership or process details are incomplete"
+        }
     }
 }
 
@@ -512,7 +514,7 @@ mod tests {
         row.permission = PermissionStatus::Partial;
         assert_eq!(
             permission_text(PortEntryView::from(&row)),
-            "partial: some process details could not be read"
+            "partial: socket ownership or process details are incomplete"
         );
         row.pid = None;
         assert!(permission_text(PortEntryView::from(&row)).starts_with("owner hidden:"));

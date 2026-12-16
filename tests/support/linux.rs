@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CMDLINE_WAIT: Duration = Duration::from_secs(10);
+const HELPER_READY_WAIT: Duration = Duration::from_secs(10);
 const CHILD_EXIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Building a deep chain re-execs this test binary once per link, so its
@@ -39,18 +39,14 @@ const KICK_EXIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Deadline for a killed helper's whole process group to drain to empty.
 const GROUP_CLEAR_WAIT: Duration = Duration::from_secs(10);
-const HELPER_LISTENER_ENV: &str = "KICKOUTCHI_TEST_HELPER_LISTENER";
-const HELPER_TREE_ENV: &str = "KICKOUTCHI_TEST_HELPER_TREE";
-const HELPER_PORT_ENV: &str = "KICKOUTCHI_TEST_HELPER_PORT";
-const HELPER_READY_ENV: &str = "KICKOUTCHI_TEST_HELPER_READY";
+include!("process_helpers.rs");
 const HELPER_BIND_ANY_ENV: &str = "KICKOUTCHI_TEST_HELPER_BIND_ANY";
 const HELPER_NONDUMPABLE_ENV: &str = "KICKOUTCHI_TEST_HELPER_NONDUMPABLE";
 const HELPER_NAME_ENV: &str = "KICKOUTCHI_TEST_HELPER_NAME";
 const HELPER_LINGER_ENV: &str = "KICKOUTCHI_TEST_HELPER_LINGER";
 
 /// Set by the lingering listener's `SIGTERM` handler.
-static HELPER_TERM_SEEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static HELPER_TERM_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn record_helper_term(_signal: libc::c_int) {
     // Only an atomic store: async-signal-safe.
@@ -166,24 +162,6 @@ fn assert_json_keys(value: &serde_json::Value, expected: &[&str]) {
         .copied()
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(actual, expected);
-}
-
-struct ChildGuard {
-    child: Child,
-}
-
-impl ChildGuard {
-    fn id(&self) -> u32 {
-        self.child.id()
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        continue_pid(self.child.id());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 struct DirectoryGuard(PathBuf);
@@ -564,12 +542,13 @@ fn why_with_bind_faults(args: &[&str], library: &Path, mode: &str) -> Output {
     )
 }
 
-fn build_bind_fault_library() -> (DirectoryGuard, PathBuf) {
-    let directory = temp_file_path("bind-faults");
-    fs::create_dir(&directory).expect("bind-fault directory must be created");
+fn build_fault_library(name: &str) -> (DirectoryGuard, PathBuf) {
+    let directory = temp_file_path(name);
+    fs::create_dir(&directory).expect("fault directory must be created");
     let guard = DirectoryGuard(directory.clone());
-    let library = directory.join("libkickoutchi_bind_faults.so");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bind_faults.c");
+    let library = directory.join(format!("libkickoutchi_{name}_faults.so"));
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}_faults.c"));
     let output = run_command_with_deadline(
         Command::new("cc")
             .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"])
@@ -580,35 +559,10 @@ fn build_bind_fault_library() -> (DirectoryGuard, PathBuf) {
         None,
         CHILD_EXIT_WAIT,
     )
-    .expect("C compiler must build the bind-fault fixture before its deadline");
+    .expect("C compiler must build the fault fixture before its deadline");
     assert!(
         output.status.success(),
-        "bind-fault fixture compilation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    (guard, library)
-}
-
-fn build_collect_fault_library() -> (DirectoryGuard, PathBuf) {
-    let directory = temp_file_path("collect-faults");
-    fs::create_dir(&directory).expect("collect-fault directory must be created");
-    let guard = DirectoryGuard(directory.clone());
-    let library = directory.join("libkickoutchi_collect_faults.so");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/collect_faults.c");
-    let output = run_command_with_deadline(
-        Command::new("cc")
-            .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror"])
-            .arg(&source)
-            .arg("-ldl")
-            .arg("-o")
-            .arg(&library),
-        None,
-        CHILD_EXIT_WAIT,
-    )
-    .expect("C compiler must build the collect-fault fixture before its deadline");
-    assert!(
-        output.status.success(),
-        "collect-fault fixture compilation failed: {}",
+        "fault fixture compilation failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     (guard, library)
@@ -657,50 +611,17 @@ fn run_binary(path: impl AsRef<std::ffi::OsStr>, args: &[&str], stdin: Option<&s
     output
 }
 
-fn run_why_with_closed_stdout(args: &[&str]) -> Output {
-    let config_home = isolated_config_home();
-    let config_guard = DirectoryGuard(config_home.clone());
-    let (reader, writer) = UnixStream::pair().expect("test pipe must be created");
-    drop(reader);
-    let child = Command::new(kick_binary())
-        .env("XDG_CONFIG_HOME", &config_home)
-        .arg("why")
-        .args(args)
-        .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("why binary must run with a closed stdout reader");
-    let output = collect_child_output(child, None, KICK_EXIT_WAIT)
-        .expect("why output must be collected before its deadline");
-    drop(config_guard);
-    output
-}
-
-fn run_list_with_closed_stdout(args: &[&str]) -> Output {
-    let config_home = isolated_config_home();
-    let config_guard = DirectoryGuard(config_home.clone());
-    let (reader, writer) = UnixStream::pair().expect("test pipe must be created");
-    drop(reader);
-    let child = Command::new(kickoutchi_binary())
-        .env("XDG_CONFIG_HOME", &config_home)
-        .arg("list")
-        .args(args)
-        .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("list binary must run with a closed stdout reader");
-    let output = collect_child_output(child, None, KICK_EXIT_WAIT)
-        .expect("list output must be collected before its deadline");
-    drop(config_guard);
-    output
-}
-
 fn run_subcommand_with_closed_stdout(subcommand: &str, args: &[&str]) -> Output {
     let config_home = isolated_config_home();
     let config_guard = DirectoryGuard(config_home.clone());
     let (reader, writer) = UnixStream::pair().expect("test pipe must be created");
     drop(reader);
-    let child = Command::new(kickoutchi_binary())
+    let binary = if subcommand == "why" {
+        kick_binary()
+    } else {
+        kickoutchi_binary()
+    };
+    let child = Command::new(binary)
         .env("XDG_CONFIG_HOME", &config_home)
         .arg(subcommand)
         .args(args)
@@ -797,68 +718,7 @@ fn spawn_listener_process_with_env(
 }
 
 fn spawn_group_process() -> (ChildGuard, u16, u32, PathBuf) {
-    let ready_file = temp_file_path("group-ready");
-    let child = Command::new(std::env::current_exe().expect("test binary path must resolve"))
-        .env(HELPER_TREE_ENV, "group-orphan")
-        .env(HELPER_READY_ENV, &ready_file)
-        .args([
-            "--exact",
-            "linux::helper_process_tree",
-            "--ignored",
-            "--nocapture",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("group helper process must start");
-    let guard = ChildGuard { child };
-    wait_for_file(&ready_file);
-    let ready = fs::read_to_string(&ready_file).expect("group ready file must be readable");
-    let mut parts = ready.split_whitespace();
-    let port = parts
-        .next()
-        .expect("ready file must contain port")
-        .parse::<u16>()
-        .expect("group helper port must be a u16");
-    let orphan_pid = parts
-        .next()
-        .expect("ready file must contain orphan pid")
-        .parse::<u32>()
-        .expect("group orphan pid must be a u32");
-    (guard, port, orphan_pid, ready_file)
-}
-
-
-fn spawn_tree_process(mode: &str) -> (ChildGuard, u16, u32, PathBuf) {
-    let ready_file = temp_file_path("tree-ready");
-    let child = Command::new(std::env::current_exe().expect("test binary path must resolve"))
-        .env(HELPER_TREE_ENV, mode)
-        .env(HELPER_READY_ENV, &ready_file)
-        .args([
-            "--exact",
-            "linux::helper_process_tree",
-            "--ignored",
-            "--nocapture",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("tree helper process must start");
-    let guard = ChildGuard { child };
-    wait_for_file(&ready_file);
-    let ready = fs::read_to_string(&ready_file).expect("tree ready file must be readable");
-    let mut parts = ready.split_whitespace();
-    let port = parts
-        .next()
-        .expect("ready file must contain port")
-        .parse::<u16>()
-        .expect("tree helper port must be a u16");
-    let child_pid = parts
-        .next()
-        .expect("ready file must contain child pid")
-        .parse::<u32>()
-        .expect("tree helper child pid must be a u32");
-    (guard, port, child_pid, ready_file)
+    spawn_tree_process("group-orphan")
 }
 
 fn temp_file_path(label: &str) -> PathBuf {
@@ -870,44 +730,6 @@ fn temp_file_path(label: &str) -> PathBuf {
         "kickoutchi-cli-contract-{label}-{}-{unique}",
         std::process::id(),
     ))
-}
-
-fn wait_for_file(path: &Path) {
-    wait_for_file_within(path, CMDLINE_WAIT);
-}
-
-fn wait_for_file_within(path: &Path, wait: Duration) {
-    let deadline = Instant::now() + wait;
-    loop {
-        if path.exists() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "helper process never created ready file {}",
-            path.display(),
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn wait_for_child_exit(guard: &mut ChildGuard) {
-    let deadline = Instant::now() + CHILD_EXIT_WAIT;
-    loop {
-        if guard
-            .child
-            .try_wait()
-            .expect("child exit status must be readable")
-            .is_some()
-        {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "helper process did not exit after SIGTERM",
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn wait_for_pid_gone(pid: u32) {
@@ -1104,7 +926,11 @@ fn linger_after_term(listener: TcpListener) -> ! {
             record_helper_term as extern "C" fn(libc::c_int) as libc::sighandler_t,
         )
     };
-    assert_ne!(previous, libc::SIG_ERR, "helper SIGTERM handler must install");
+    assert_ne!(
+        previous,
+        libc::SIG_ERR,
+        "helper SIGTERM handler must install"
+    );
     let mut listener = Some(listener);
     let deadline = std::time::Instant::now() + IPC_WAIT;
     while std::time::Instant::now() < deadline {

@@ -338,7 +338,7 @@ fn snapshot_json_is_available_from_kick_alias_and_list_help() {
 
 #[test]
 fn snapshot_json_closed_stdout_is_success() {
-    let output = run_list_with_closed_stdout(&["--snapshot-json"]);
+    let output = run_subcommand_with_closed_stdout("list", &["--snapshot-json"]);
 
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stderr.is_empty(), "{}", stderr(&output));

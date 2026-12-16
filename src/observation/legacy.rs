@@ -68,13 +68,6 @@ pub(super) fn project_legacy_with_limit(
         .collect())
 }
 
-pub(super) const fn owner_pid(owner: &OwnerObservation) -> u32 {
-    match owner {
-        OwnerObservation::Verified(identity) => identity.pid,
-        OwnerObservation::UnverifiedPid { pid, .. } => *pid,
-    }
-}
-
 fn legacy_entry(row: &PortRowSource<'_>, platform: Platform) -> PortEntry {
     let process = row.process;
     PortEntry {

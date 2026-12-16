@@ -340,6 +340,7 @@ fn summary_counts_outcomes_and_details_only_problems() {
     let api = KillTarget::from_entries(102, [views[1]], None);
     let docs = KillTarget::from_entries(103, [views[2]], None);
     let settled = settle::SettleReport {
+        elapsed: std::time::Duration::from_millis(2100),
         exited: vec![101],
         running: vec![103],
         unknown: Vec::new(),
@@ -368,7 +369,7 @@ fn summary_counts_outcomes_and_details_only_problems() {
     );
     assert_eq!(
         lines[2],
-        "  still running 2.0s after SIGTERM: PID 103 (docs); rerun `kick kill --pid 103 --tree --force` to send SIGKILL (it also stops the process's children)"
+        "  still running 2.1s into checks after SIGTERM: PID 103 (docs); rerun `kick kill --pid 103 --tree --force` to send SIGKILL (it also stops the process's children)"
     );
     assert!(
         lines[3].starts_with("  still visible: TCP 127.0.0.1:3002;"),
@@ -383,6 +384,7 @@ fn partial_visibility_limits_port_claims_and_retry_scope_per_survivor() {
     let web = KillTarget::from_entries(101, [crate::model::PortEntryView::from(&rows[0])], None);
     let api = KillTarget::from_entries(102, [crate::model::PortEntryView::from(&rows[1])], None);
     let settled = settle::SettleReport {
+        elapsed: std::time::Duration::from_millis(2100),
         exited: vec![],
         running: vec![101, 102],
         unknown: vec![],
@@ -414,6 +416,7 @@ fn a_clean_batch_summary_is_one_line() {
         .collect::<Vec<_>>();
     let web = KillTarget::from_entries(101, [views[0]], None);
     let settled = settle::SettleReport {
+        elapsed: std::time::Duration::from_millis(2100),
         exited: vec![101],
         running: Vec::new(),
         unknown: Vec::new(),

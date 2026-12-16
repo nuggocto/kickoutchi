@@ -542,6 +542,15 @@ pub(crate) enum OwnerObservation {
     },
 }
 
+impl OwnerObservation {
+    pub(crate) const fn pid(&self) -> u32 {
+        match self {
+            Self::Verified(identity) => identity.pid,
+            Self::UnverifiedPid { pid, .. } => *pid,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SocketObservation {
     pub(crate) local_endpoint: EndpointIdentity,
@@ -835,7 +844,7 @@ impl NetworkSnapshot {
                 socket
                     .owners
                     .iter()
-                    .filter(|owner| owner_pid(owner) == pid)
+                    .filter(|owner| owner.pid() == pid)
                     .count()
             } else {
                 socket.owners.len().max(1)
@@ -861,7 +870,7 @@ impl NetworkSnapshot {
                 continue;
             }
             for (owner_index, owner) in socket.owners.iter().enumerate() {
-                if target_pid.is_some_and(|pid| owner_pid(owner) != pid) {
+                if target_pid.is_some_and(|pid| owner.pid() != pid) {
                     continue;
                 }
                 let protected = match owner {
@@ -1777,7 +1786,6 @@ fn materialize_processes(
 
 mod legacy;
 
-use legacy::owner_pid;
 #[cfg(test)]
 pub(crate) use legacy::project_legacy;
 #[cfg(test)]

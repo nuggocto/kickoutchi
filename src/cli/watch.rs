@@ -1090,7 +1090,7 @@ impl GapIndex {
             append_gap_bucket(bucket, snapshot, gaps, total);
         }
         for owner in &socket.owners {
-            if let Some(bucket) = self.by_pid.get(&owner_pid(owner)) {
+            if let Some(bucket) = self.by_pid.get(&owner.pid()) {
                 append_gap_bucket(bucket, snapshot, gaps, total);
             }
         }
@@ -1167,7 +1167,7 @@ fn write_human_event(
         .owners
         .iter()
         .take(crate::observation::SERIALIZED_OWNERS_MAX)
-        .map(owner_pid)
+        .map(OwnerObservation::pid)
         .map(|pid| pid.to_string())
         .collect::<Vec<_>>()
         .join(",");
@@ -1438,13 +1438,6 @@ fn validate_wall_interval(
         .duration_since(started)
         .map(|_| ())
         .map_err(|_| ObservationError::InvalidWallClockInterval)
-}
-
-const fn owner_pid(owner: &OwnerObservation) -> u32 {
-    match owner {
-        OwnerObservation::Verified(identity) => identity.pid,
-        OwnerObservation::UnverifiedPid { pid, .. } => *pid,
-    }
 }
 
 fn collector_error_code(error: &CollectorError) -> &'static str {

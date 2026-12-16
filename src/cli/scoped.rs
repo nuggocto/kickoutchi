@@ -74,11 +74,7 @@ pub(super) fn run_tree_kill(
     config: &Config,
     entries: &[PortEntryView<'_>],
 ) -> ExitReason {
-    let mode = if args.force {
-        KillMode::Force
-    } else {
-        KillMode::Terminate
-    };
+    let mode = args.mode();
     #[cfg(target_os = "linux")]
     let mut ops = crate::platform::linux::LinuxTreeOps::new();
     #[cfg(target_os = "macos")]
@@ -109,11 +105,7 @@ pub(super) fn run_tree_kill(
     config: &Config,
     entries: &[PortEntryView<'_>],
 ) -> ExitReason {
-    let mode = if args.force {
-        KillMode::Force
-    } else {
-        KillMode::Terminate
-    };
+    let mode = args.mode();
     run_windows_tree_kill(args, config, entries, mode)
 }
 
@@ -1011,11 +1003,7 @@ pub(super) fn run_group_kill(
     config: &Config,
     entries: &[PortEntryView<'_>],
 ) -> ExitReason {
-    let mode = if args.force {
-        KillMode::Force
-    } else {
-        KillMode::Terminate
-    };
+    let mode = args.mode();
     #[cfg(target_os = "linux")]
     let mut ops = crate::platform::linux::LinuxTreeOps::new();
     #[cfg(target_os = "macos")]

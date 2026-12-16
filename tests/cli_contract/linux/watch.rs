@@ -527,7 +527,7 @@ fn watch_real_binary_observes_baseline_release_and_bind() {
 #[test]
 fn watch_real_binary_recovers_after_one_native_collection_failure() {
     let _host_observation = lock_host_observation();
-    let (_library_guard, library) = build_collect_fault_library();
+    let (_library_guard, library) = build_fault_library("collect");
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("watch fixture must bind");
     let port = listener
         .local_addr()

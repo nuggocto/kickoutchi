@@ -42,6 +42,8 @@ pub(super) enum PortsStatus {
 /// The exit and port facts observed after termination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SettleReport {
+    /// Time from the start of polling to the last exit check.
+    pub(super) elapsed: Duration,
     pub(super) exited: Vec<u32>,
     pub(super) running: Vec<u32>,
     /// PIDs whose exit check kept failing, with the last unsanitized error.
@@ -83,6 +85,8 @@ pub(super) fn settle(
     ports: &[KillTargetPort],
     probe: &mut SettleProbe<'_>,
 ) -> SettleReport {
+    let start = std::time::Instant::now();
+    let mut elapsed = Duration::ZERO;
     let mut pending = identities.to_vec();
     let mut exited = Vec::new();
     let mut last_errors = BTreeMap::new();
@@ -98,6 +102,7 @@ pub(super) fn settle(
     let mut survivors_with_visible_ports = Vec::new();
 
     for attempt in 0..SETTLE_ATTEMPTS_MAX {
+        elapsed = start.elapsed();
         pending.retain(|identity| match (probe.observe_exit)(*identity) {
             ExitObservation::Exited => {
                 exited.push(identity.pid);
@@ -174,6 +179,7 @@ pub(super) fn settle(
     exited.sort_unstable();
     running.sort_unstable();
     SettleReport {
+        elapsed,
         exited,
         running,
         unknown,
@@ -236,14 +242,6 @@ fn surviving_identities_owning_visible_port(
     owners
 }
 
-/// The settle window as shown to users, for example `2.0s`.
-pub(super) fn settle_window_text() -> String {
-    let window = SETTLE_RETRY_DELAY.saturating_mul(
-        u32::try_from(SETTLE_ATTEMPTS_MAX).expect("the settle attempt bound fits u32"),
-    );
-    format!("{:.1}s", window.as_secs_f64())
-}
-
 /// The command that sends `SIGKILL` to processes that outlived `SIGTERM`, as
 /// a clause to append to a warning, or an empty string when none applies.
 ///
@@ -294,8 +292,8 @@ pub(super) fn single_report_lines(
         ));
     } else {
         lines.push(format!(
-            "warning: {identity} is still running {} after {}; it may still be shutting down{}",
-            settle_window_text(),
+            "warning: {identity} is still running {:.1}s into checks after {}; it may still be shutting down{}",
+            report.elapsed.as_secs_f64(),
             mode.delivery_label(target.platform),
             // A plain retry needs this surviving process identity to still own
             // a visible listening TCP or bound UDP port.
@@ -332,9 +330,9 @@ pub(super) fn scoped_report_lines(
     }
     if !report.running.is_empty() {
         lines.push(format!(
-            "warning: PID(s) {} still running {} after {}; they may still be shutting down{}",
+            "warning: PID(s) {} still running {:.1}s into checks after {}; they may still be shutting down{}",
             crate::tree::format_pid_list(&report.running),
-            settle_window_text(),
+            report.elapsed.as_secs_f64(),
             mode.delivery_label(root.platform),
             sigkill_retry_hint(root.platform, mode, &report.running, false),
         ));

@@ -58,14 +58,17 @@
         {
           default = {
             type = "app";
+            meta.description = package.meta.description;
             program = "${package}/bin/kickoutchi";
           };
           kickoutchi = {
             type = "app";
+            meta.description = package.meta.description;
             program = "${package}/bin/kickoutchi";
           };
           kick = {
             type = "app";
+            meta.description = package.meta.description;
             program = "${package}/bin/kick";
           };
         });

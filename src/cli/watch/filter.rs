@@ -15,7 +15,7 @@ use crate::public_output::socket_state_name;
 use crate::query::{AddressFamily, FilterTerm, StateFilter};
 use crate::watch::{EventSide, EventSides, WatchEvent};
 
-use super::{WatchOptions, owner_pid};
+use super::WatchOptions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FilterResult {
@@ -364,7 +364,7 @@ fn evaluate_term(
         }
         FilterTerm::Plain(needle) => {
             if common_plain_match
-                || owner.is_some_and(|owner| owner_pid(owner).to_string().contains(needle))
+                || owner.is_some_and(|owner| owner.pid().to_string().contains(needle))
             {
                 Truth::True
             } else {
@@ -529,7 +529,7 @@ fn process_plain_match(
     normalized: &NormalizedProcessMetadata,
     needle: &str,
 ) -> bool {
-    owner.is_some_and(|owner| owner_pid(owner).to_string().contains(needle))
+    owner.is_some_and(|owner| owner.pid().to_string().contains(needle))
         || normalized
             .name
             .as_deref()

@@ -117,7 +117,7 @@ pub(crate) enum Command {
     /// refusing if a second visible owner appears) and reports afterward
     /// whether the port closed.
     ///
-    /// After delivery, kill waits up to two seconds and reports, on separate
+    /// After delivery, kill polls for about two seconds and reports, on separate
     /// stderr lines, whether each signalled process exited and whether its
     /// confirmed ports are still visible. Exit code 0 means the signal was
     /// accepted, not that the process exited: a process can close its ports
@@ -197,9 +197,9 @@ pub(crate) struct InspectArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct ListArgs {
-    /// Only show rows bound to this exact port.
-    #[arg(long, value_parser = parse_port)]
-    port: Option<u16>,
+    /// Match any listed port in one scan. Repeat --port or use commas.
+    #[arg(long, value_parser = parse_port, value_delimiter = ',')]
+    port: Vec<u16>,
 
     /// Only show rows whose process name contains this text.
     #[arg(long, value_parser = parse_process)]
@@ -370,6 +370,16 @@ pub(crate) struct KillArgs {
     tree: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     group: bool,
+}
+
+impl KillArgs {
+    const fn mode(&self) -> crate::process::KillMode {
+        if self.force {
+            crate::process::KillMode::Force
+        } else {
+            crate::process::KillMode::Terminate
+        }
+    }
 }
 
 enum OneShotCommand<'a> {
@@ -946,12 +956,25 @@ mod tests {
         let Some(Command::List(args)) = cli.command else {
             panic!("expected a list command");
         };
-        assert_eq!(args.port, Some(3000));
+        assert_eq!(args.port, [3000]);
         assert_eq!(args.process.as_deref(), Some("node"));
         assert_eq!(args.filter.as_deref(), Some("scope:public"));
         assert_eq!(args.sort, Some(SortMode::Scope));
         assert!(args.json);
         assert!(!args.snapshot_json);
+    }
+
+    #[test]
+    fn list_ports_combine_repeated_and_comma_separated_values() {
+        let cli =
+            Cli::try_parse_from(["kick", "list", "--port", "80,443", "--port", "8080"]).unwrap();
+        let Some(Command::List(args)) = cli.command else {
+            panic!("expected list")
+        };
+        assert_eq!(args.port, [80, 443, 8080]);
+        for invalid in ["80,", "80,0", "443,65536", "80,,443"] {
+            assert!(Cli::try_parse_from(["kick", "list", "--port", invalid]).is_err());
+        }
     }
 
     #[test]

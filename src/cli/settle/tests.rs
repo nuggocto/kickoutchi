@@ -3,8 +3,7 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::scoped_report_lines;
 use super::{
-    PortsStatus, SETTLE_ATTEMPTS_MAX, SettleProbe, SettleReport, settle, settle_window_text,
-    single_report_lines,
+    PortsStatus, SETTLE_ATTEMPTS_MAX, SettleProbe, SettleReport, settle, single_report_lines,
 };
 use crate::cli::test_support::{entry, entry_with_pid};
 use crate::collector::CollectorError;
@@ -369,6 +368,7 @@ fn only_a_persistent_check_failure_is_unknown() {
 
 fn report(exited: &[u32], running: &[u32], ports: PortsStatus) -> SettleReport {
     SettleReport {
+        elapsed: std::time::Duration::from_millis(2300),
         exited: exited.to_vec(),
         running: running.to_vec(),
         unknown: Vec::new(),
@@ -412,10 +412,7 @@ fn single_report_warns_when_the_process_outlives_sigterm() {
     // must name the scoped kill that can target a portless process.
     assert_eq!(
         lines[0],
-        format!(
-            "warning: PID 18422 (node) is still running {} after SIGTERM; it may still be shutting down; rerun `kick kill --pid 18422 --tree --force` to send SIGKILL (it also stops the process's children)",
-            settle_window_text()
-        )
+        "warning: PID 18422 (node) is still running 2.3s into checks after SIGTERM; it may still be shutting down; rerun `kick kill --pid 18422 --tree --force` to send SIGKILL (it also stops the process's children)"
     );
     assert_eq!(lines[1], "confirmed target ports are no longer visible");
 }
@@ -560,9 +557,4 @@ fn windows_reports_never_suggest_sigkill() {
     );
 
     assert!(!lines[0].contains("SIGKILL"), "{lines:?}");
-}
-
-#[test]
-fn settle_window_text_matches_the_poll_budget() {
-    assert_eq!(settle_window_text(), "2.0s");
 }

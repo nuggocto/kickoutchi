@@ -6,13 +6,22 @@
 set -euo pipefail
 
 usage() {
-    echo "usage: $0 [--distrib] <distrib-dir>" >&2
+    echo "usage: $0 [--canonical-alias] [--distrib] <distrib-dir>" >&2
     exit 2
 }
 
+canonical_alias=0
 distrib=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --canonical-alias)
+            # Release builds link the same entry point twice under different
+            # crate names. Require identical sources before sharing storage.
+            bins="$(dirname "$0")/../../src/bin"
+            cmp "$bins/kick.rs" "$bins/kickoutchi.rs"
+            canonical_alias=1
+            shift
+            ;;
         --distrib)
             [ "$#" -ge 2 ] || usage
             distrib="$2"
@@ -93,6 +102,8 @@ while IFS= read -r line || [ -n "$line" ]; do
         continue
     fi
 
+    # Match the literal variable name in the generated installer.
+    # shellcheck disable=SC2016
     if [ "$line" = '    case "$_artifact_name" in ' ] || [ "$line" = '    case "$_artifact_name" in' ]; then
         in_case=1
         printf '%s\n' "$line"
@@ -175,7 +186,7 @@ fi
 
 # Pass 2: make archive verification mandatory, add updater verification before
 # unpacking/installing, and replace verify_checksum with a fail-closed verifier.
-awk -v q="'" '
+awk -v canonical_alias="$canonical_alias" -v q="'" '
 BEGIN {
     links_patched = 0
     archive_patched = 0
@@ -303,10 +314,12 @@ END {
         # regular filenames and the cargo-dist receipt, even without hard links.
         if (lines[i] == "    # Like the above, but no aliases") {
             links_patched++
-            print "    # Share storage only for identical executables on a supporting filesystem."
+            print "    # Keep both command names even on filesystems without hard links."
             print "    if [ -f \"$_install_temp/kick\" ] && [ ! -L \"$_install_temp/kick\" ] &&"
             print "       [ -f \"$_install_temp/kickoutchi\" ] && [ ! -L \"$_install_temp/kickoutchi\" ] &&"
-            print "       check_cmd cmp && cmp -s \"$_install_temp/kickoutchi\" \"$_install_temp/kick\" &&"
+            if (!canonical_alias) {
+                print "       check_cmd cmp && cmp -s \"$_install_temp/kickoutchi\" \"$_install_temp/kick\" &&"
+            }
             print "       ln \"$_install_temp/kickoutchi\" \"$_install_temp/.kick-link\" 2>/dev/null; then"
             print "        ensure mv -f \"$_install_temp/.kick-link\" \"$_install_temp/kick\""
             print "    fi"

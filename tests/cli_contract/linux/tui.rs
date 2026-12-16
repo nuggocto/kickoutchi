@@ -27,9 +27,13 @@ struct TuiOnPty {
 /// Start the TUI as the session leader of a fresh pty, as a terminal emulator
 /// starts a shell, so the hangup's `SIGHUP` goes to the TUI itself.
 fn spawn_tui_on_pty() -> TuiOnPty {
+    spawn_with_hangup(libc::SIG_DFL, false)
+}
+
+fn spawn_with_hangup(disposition: libc::sighandler_t, blocked: bool) -> TuiOnPty {
     let config = super::super::TemporaryDirectory::new("tui-pty");
     let config_path = config.path().join("config.toml");
-    fs::write(&config_path, "").unwrap();
+    fs::write(&config_path, "refresh_interval_seconds = 60").unwrap();
 
     // std opens with O_CLOEXEC, so concurrent test children never inherit the
     // master and keep the pty alive after it is closed here.
@@ -89,29 +93,32 @@ fn spawn_tui_on_pty() -> TuiOnPty {
     // is zero-initialized and populated with sigemptyset before use.
     unsafe {
         command.pre_exec(move || {
-            // Reset SIGHUP and SIGTERM to SIG_DFL and unblock them so a parent
-            // shell or test runner running with SIG_IGN (e.g., nohup or
-            // non-interactive harnesses) does not mask the child's signal behavior.
-            let mut default_action: libc::sigaction = std::mem::zeroed();
-            default_action.sa_sigaction = libc::SIG_DFL;
-            if libc::sigemptyset(&raw mut default_action.sa_mask) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut unblock: libc::sigset_t = std::mem::zeroed();
-            if libc::sigemptyset(&raw mut unblock) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            for signal in [libc::SIGHUP, libc::SIGTERM] {
-                if libc::sigaction(signal, &raw const default_action, std::ptr::null_mut()) < 0
-                    || libc::sigaddset(&raw mut unblock, signal) < 0
+            // Make the inherited state independent of the test runner.
+            for (signal, action, mask) in [
+                (libc::SIGTERM, libc::SIG_DFL, libc::SIG_UNBLOCK),
+                (
+                    libc::SIGHUP,
+                    disposition,
+                    if blocked {
+                        libc::SIG_BLOCK
+                    } else {
+                        libc::SIG_UNBLOCK
+                    },
+                ),
+            ] {
+                let mut handler: libc::sigaction = std::mem::zeroed();
+                handler.sa_sigaction = action;
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                if libc::sigemptyset(&raw mut handler.sa_mask) < 0
+                    || libc::sigaction(signal, &raw const handler, std::ptr::null_mut()) < 0
+                    || libc::sigemptyset(&raw mut set) < 0
+                    || libc::sigaddset(&raw mut set, signal) < 0
+                    || libc::sigprocmask(mask, &raw const set, std::ptr::null_mut()) < 0
                 {
                     return Err(io::Error::last_os_error());
                 }
             }
-            if libc::sigprocmask(libc::SIG_UNBLOCK, &raw const unblock, std::ptr::null_mut()) < 0
-                || libc::setsid() < 0
-                || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0
-            {
+            if libc::setsid() < 0 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -225,4 +232,50 @@ fn tui_honors_sigterm_while_its_terminal_is_open() {
     let status = tui.wait_for_exit();
 
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+}
+
+#[test]
+fn tui_exits_on_hangup_even_when_inherited_ignored_or_blocked() {
+    for (disposition, blocked) in [
+        (libc::SIG_IGN, false),
+        (libc::SIG_DFL, true),
+        (libc::SIG_IGN, true),
+    ] {
+        let mut tui = spawn_with_hangup(disposition, blocked);
+        tui.hang_up();
+        let status = tui.wait_for_exit();
+        assert_eq!(status.signal(), Some(libc::SIGHUP), "{status:?}");
+    }
+}
+
+/// Measure the child's CPU clock after startup, with refresh outside the
+/// sample. Leave ample room for slow CI while catching a busy input loop.
+#[test]
+fn idle_tui_waits_for_input_without_spinning() {
+    let mut tui = spawn_tui_on_pty();
+    let pid = libc::pid_t::try_from(tui.child.child_mut().id()).unwrap();
+    let mut clock = 0;
+    // SAFETY: the live child is ours and clock points to writable storage.
+    assert_eq!(unsafe { libc::clock_getcpuclockid(pid, &raw mut clock) }, 0);
+    let elapsed = || {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock identifies our child and ts is a writable timespec.
+        assert_eq!(unsafe { libc::clock_gettime(clock, &raw mut ts) }, 0);
+        Duration::new(
+            ts.tv_sec.try_into().unwrap(),
+            ts.tv_nsec.try_into().unwrap(),
+        )
+    };
+    let start = Instant::now();
+    let before = elapsed();
+    tui.drain(start + Duration::from_secs(2), |_| false);
+    let cpu = elapsed().checked_sub(before).unwrap();
+    let wall = start.elapsed();
+    eprintln!("idle TUI used {cpu:?} CPU in {wall:?}");
+    assert!(cpu < wall / 5, "idle TUI used {cpu:?} CPU in {wall:?}");
+    tui.master().write_all(b"q").unwrap();
+    assert!(tui.wait_for_exit().success());
 }

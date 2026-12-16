@@ -602,7 +602,7 @@ fn pid_kill_warns_when_the_port_closes_but_the_process_keeps_running() {
     // not claim the process exited.
     assert_eq!(killed.status.code(), Some(0), "{text}");
     assert!(
-        text.contains("is still running 2.0s after SIGTERM"),
+        text.contains("is still running ") && text.contains("s into checks after SIGTERM"),
         "{text}"
     );
     let tree_retry = format!("`kick kill --pid {pid_text} --tree --force`");

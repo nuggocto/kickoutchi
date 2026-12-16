@@ -23,7 +23,7 @@ pub(crate) const FILTER_TEXT_MAX_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct QueryOptions<'a> {
-    pub(crate) port: Option<u16>,
+    pub(crate) ports: &'a [u16],
     pub(crate) process: Option<&'a str>,
     pub(crate) filter_text: &'a str,
     pub(crate) sort_mode: SortMode,
@@ -232,6 +232,7 @@ pub(crate) fn filter_preordered_view_indices_by<'a>(
 }
 
 struct PreparedQuery {
+    ports: Vec<u16>,
     terms: Vec<PreparedFilterTerm>,
     cheap_term_count: usize,
     process_needle: Option<String>,
@@ -296,7 +297,7 @@ fn prepare_query(options: QueryOptions<'_>) -> Result<PreparedQuery, QueryError>
     if options.capabilities != QueryCapabilities::LIST {
         return Err(QueryError::FullStateEntriesRequired);
     }
-    if options.port == Some(0) {
+    if options.ports.contains(&0) {
         return Err(invalid_value("port", "0", "a TCP/UDP port from 1 to 65535"));
     }
     if options.process == Some("") {
@@ -314,8 +315,12 @@ fn prepare_query(options: QueryOptions<'_>) -> Result<PreparedQuery, QueryError>
     let cheap_term_count = terms.partition_point(PreparedFilterTerm::is_cheap);
     let process_needle = options.process.map(normalized);
     let explicit_filter_active =
-        options.port.is_some() || options.process.is_some() || !terms.is_empty();
+        !options.ports.is_empty() || options.process.is_some() || !terms.is_empty();
+    let mut ports = options.ports.to_vec();
+    ports.sort_unstable();
+    ports.dedup();
     Ok(PreparedQuery {
+        ports,
         terms,
         cheap_term_count,
         process_needle,
@@ -359,7 +364,7 @@ struct ParentSortKey {
 
 #[derive(Clone, Copy)]
 struct QueryFilterPlan<'a> {
-    port: Option<u16>,
+    ports: &'a [u16],
     process_needle: Option<&'a str>,
     cheap_terms: &'a [PreparedFilterTerm],
     metadata_terms: &'a [PreparedFilterTerm],
@@ -370,7 +375,7 @@ impl<'a> QueryFilterPlan<'a> {
     fn new(options: &QueryOptions<'_>, prepared: &'a PreparedQuery) -> Self {
         let (cheap_terms, metadata_terms) = prepared.terms.split_at(prepared.cheap_term_count);
         Self {
-            port: options.port,
+            ports: &prepared.ports,
             process_needle: prepared.process_needle.as_deref(),
             cheap_terms,
             metadata_terms,
@@ -380,7 +385,7 @@ impl<'a> QueryFilterPlan<'a> {
 
     fn all_rows_match_without_metadata(self) -> bool {
         !self.hide_system_processes
-            && self.port.is_none()
+            && self.ports.is_empty()
             && self.process_needle.is_none()
             && self.cheap_terms.is_empty()
             && self.metadata_terms.is_empty()
@@ -392,9 +397,7 @@ fn entry_matches<'value, 'needle>(
     filter_plan: QueryFilterPlan<'needle>,
     metadata: &mut MetadataMatchCache<'value, 'needle>,
 ) -> bool {
-    if filter_plan
-        .port
-        .is_some_and(|port| entry.local_port != port)
+    if !filter_plan.ports.is_empty() && filter_plan.ports.binary_search(&entry.local_port).is_err()
     {
         return false;
     }
@@ -999,7 +1002,7 @@ mod tests {
 
     fn query(filter_text: &str) -> QueryOptions<'_> {
         QueryOptions {
-            port: None,
+            ports: &[],
             process: None,
             filter_text,
             sort_mode: SortMode::Port,
@@ -1300,7 +1303,7 @@ mod tests {
         ));
 
         let mut direct = query("");
-        direct.port = Some(0);
+        direct.ports = &[0];
         assert!(matches!(
             query_view_indices(&views, direct),
             Err(QueryError::InvalidValue { field: "port", .. })

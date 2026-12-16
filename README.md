@@ -118,8 +118,8 @@ scoop update kickoutchi
 ```
 
 A Git or Nix install without a tag follows the default branch, which can be
-ahead of the latest release. To pin a release, name its tag: add `--tag v1.7.1`
-to `cargo install`, or use `github:nuggocto/kickoutchi/v1.7.1` with Nix. Replace
+ahead of the latest release. To pin a release, name its tag: add `--tag v1.8.0`
+to `cargo install`, or use `github:nuggocto/kickoutchi/v1.8.0` with Nix. Replace
 a direct-archive install by hand, after checking the new archive's checksum.
 
 ## Quick start
@@ -128,6 +128,7 @@ a direct-archive install by hand, after checking the new archive's checksum.
 kickoutchi                              # open the TUI
 kick list                               # list visible ports
 kick list --port 3000                   # one port
+kick list --port 3000,5173 --port 8080  # any of these ports in one scan
 kick list --process node --sort pid     # match a process name, sort by PID
 kick list --json                        # stable array for scripts
 kick list --snapshot-json               # full versioned snapshot
@@ -141,6 +142,11 @@ kick kill --pid 12345 --group           # a process group (Linux, macOS)
 ```
 
 Running `kick` or `kickoutchi` with no subcommand opens the TUI.
+
+For scripts checking several ports, pass them to one `list` command. Repeating
+`--port` and using commas both select the union of those ports. Other filters
+still apply. Each matching row appears once, and exit code 3 means no rows
+matched any of the requested ports.
 
 ### TUI keys
 
@@ -236,7 +242,7 @@ ports.
 ### After the signal
 
 A delivered signal doesn't mean the process exited, and a closed listener
-doesn't either. After delivery, `kill` waits up to two seconds and reports, on
+doesn't either. After delivery, `kill` polls for about two seconds and reports, on
 separate lines, whether each process exited and whether the ports are still
 open.
 

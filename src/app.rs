@@ -1621,7 +1621,7 @@ impl App {
                     .expect("snapshot and row descriptors must remain synchronized")
             },
             QueryOptions {
-                port: None,
+                ports: &[],
                 process: None,
                 filter_text: "",
                 sort_mode: self.sort_mode,
@@ -1649,7 +1649,7 @@ impl App {
         // The bound and callback share the same descriptor table. A missing
         // view therefore means the snapshot and its descriptors diverged.
         let options = QueryOptions {
-            port: None,
+            ports: &[],
             process: None,
             filter_text: &self.filter_text,
             sort_mode: self.sort_mode,

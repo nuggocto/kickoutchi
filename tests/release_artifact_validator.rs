@@ -914,6 +914,22 @@ fn validate_unix_missing_verifier_refusal(
     Ok(())
 }
 
+// Native Unix release runners support hard links. The installer fixture
+// separately tests the fallback for filesystems that do not.
+#[cfg(unix)]
+fn verify_alias_link(canonical: &Path, short: &Path) -> ValidationResult<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let inode = |path: &Path| {
+        fs::metadata(path)
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .map_err(|error| error.to_string())
+    };
+    if inode(canonical)? != inode(short)? {
+        return Err("Unix release installer did not link the two command names".to_owned());
+    }
+    Ok(())
+}
+
 fn validate_generated_installer(
     distrib_path: &Path,
     installer_path: &Path,
@@ -993,6 +1009,8 @@ fn validate_generated_installer(
     for path in [&canonical, &short, &updater] {
         require_installed_binary(path)?;
     }
+    #[cfg(unix)]
+    verify_alias_link(&canonical, &short)?;
     run_version(&canonical, env!("CARGO_PKG_VERSION"))?;
     run_version(&short, env!("CARGO_PKG_VERSION"))?;
     run_updater_help(&updater)?;
@@ -1543,6 +1561,7 @@ download_binary_and_run_installer "$@" || exit 1
         temporary: &Path,
         install_root: &Path,
         url: &str,
+        canonical_alias: bool,
     ) {
         use std::os::unix::fs::MetadataExt as _;
 
@@ -1571,7 +1590,8 @@ download_binary_and_run_installer "$@" || exit 1
         );
         assert_eq!(fs::read(&short).unwrap(), b"installed");
 
-        // A subsequent update with distinct contents must preserve both files.
+        // Only release builds with verified identical entry points opt into
+        // sharing the canonical binary when linker output differs.
         let different = script.replace(
             "printf 'installed' > \"$_install_temp/kick\"",
             "printf 'different' > \"$_install_temp/kick\"",
@@ -1580,7 +1600,11 @@ download_binary_and_run_installer "$@" || exit 1
         let update =
             run_generated_installer("sh", installer_path, temporary, install_root, url).unwrap();
         assert!(update.status.success());
-        assert_eq!(fs::read(&short).unwrap(), b"different");
+        if canonical_alias {
+            verify_alias_link(&canonical, &short).unwrap();
+        } else {
+            assert_eq!(fs::read(&short).unwrap(), b"different");
+        }
         assert_eq!(fs::read(&canonical).unwrap(), b"installed");
 
         fs::write(installer_path, script).unwrap();
@@ -1589,6 +1613,13 @@ download_binary_and_run_installer "$@" || exit 1
     #[cfg(unix)]
     #[test]
     fn unix_protect_installer_hardens_archive_and_updater_checksum_verification() {
+        for canonical_alias in [false, true] {
+            check_unix_installer(canonical_alias);
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_unix_installer(canonical_alias: bool) {
         let dir = temporary_directory("kickoutchi-protect-unix");
         let distrib = dir.path.join("distrib");
         let source = dir.path.join("source");
@@ -1621,6 +1652,9 @@ download_binary_and_run_installer "$@" || exit 1
             .arg(&protect_script)
             .args(["--distrib"])
             .arg(&distrib);
+        if canonical_alias {
+            protect.arg("--canonical-alias");
+        }
         let protect_output = run_command(&mut protect, "protect-installer.sh", BINARY_COMMAND_WAIT)
             .expect("protect-installer.sh runs");
         assert!(
@@ -1657,7 +1691,13 @@ download_binary_and_run_installer "$@" || exit 1
             String::from_utf8_lossy(&valid.stderr)
         );
 
-        check_installed_aliases(&installer_path, &dir.path, &install_root, &url);
+        check_installed_aliases(
+            &installer_path,
+            &dir.path,
+            &install_root,
+            &url,
+            canonical_alias,
+        );
 
         // Corrupted archive, corrupted updater, and missing SHA-256 tool must
         // all fail closed without modifying pre-existing installed files.

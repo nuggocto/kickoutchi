@@ -283,7 +283,9 @@ kick list --filter 'proto:tcp scope:loopback node'
 This expression has three terms, and every term must match. Repeating a field
 also means AND, so contradictory exact terms match nothing. `list --port`,
 `list --process`, `hide_system_processes`, and every `--filter` term combine
-the same way.
+the same way. Within the `--port` selector, any requested port matches.
+For example, `kick list --port 80,443 --port 8080 --filter proto:tcp` shows
+TCP rows for those three ports from a single snapshot.
 
 If the text before a token's first colon is a known field name, the token is a
 structured term and must be valid. A token without a colon is plain search. An
@@ -314,7 +316,7 @@ The CLI checks this before it collects anything.
 | `scope_id:` | Yes | Yes | Yes | Exact nonzero IPv6 interface index. |
 | `family:` | Yes | Yes | Yes | Normalized IPv4 or IPv6 family. |
 | `state:` | Error | Error | Yes | Exact full socket state. Reserved but unsupported by list/TUI. |
-| `list --port` | Yes | No | No | Separate exact-port CLI selector, `1..=65535`. |
+| `list --port` | Yes | No | No | One or more exact ports in `1..=65535`, repeated or comma-separated. |
 | `list --process` | Yes | No | No | Separate case-insensitive process-name substring selector. |
 | `watch --tcp`, `--udp` | No | No | Yes | Protocol selectors; neither means both, and both may be supplied. |
 | `watch --address`, `--scope-id`, `--port` | No | No | Yes | Endpoint selectors applied before filter terms. |

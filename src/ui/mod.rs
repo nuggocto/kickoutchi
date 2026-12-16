@@ -206,8 +206,8 @@ extern "C" fn record_termination_signal(signal: libc::c_int) {
 
 /// Catches `SIGTERM` so the TUI restores the terminal before it exits.
 ///
-/// `SIGHUP` keeps its default action on purpose. It arrives when the terminal
-/// closes, and there is nothing left to restore then. crossterm 0.29's input
+/// Restore the default `SIGHUP` action even if the launcher ignored it.
+/// It arrives when the terminal closes, and there is nothing left to restore then. crossterm 0.29's input
 /// reader also loops forever on a hung-up terminal, so a handled `SIGHUP`
 /// could never be acted on, and the process would outlive its window. Kills
 /// stay safe: the kill owner blocks `SIGHUP` with `KillCancellationGuard` and
@@ -216,6 +216,7 @@ extern "C" fn record_termination_signal(signal: libc::c_int) {
 #[cfg(unix)]
 struct TuiSignalGuard {
     previous_term: libc::sigaction,
+    previous_hup: libc::sigaction,
     installed: bool,
 }
 
@@ -237,8 +238,20 @@ impl TuiSignalGuard {
                 return Err(io::Error::last_os_error());
             }
 
+            action.sa_sigaction = libc::SIG_DFL;
+            let mut previous_hup: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGHUP, &raw const action, &raw mut previous_hup) != 0 {
+                let error = io::Error::last_os_error();
+                libc::sigaction(
+                    libc::SIGTERM,
+                    &raw const previous_term,
+                    std::ptr::null_mut(),
+                );
+                return Err(error);
+            }
             Ok(Self {
                 previous_term,
+                previous_hup,
                 installed: true,
             })
         }
@@ -249,17 +262,18 @@ impl TuiSignalGuard {
             return Ok(());
         }
 
-        // SAFETY: this action was returned by a successful `sigaction` call
-        // and remains valid for the lifetime of the guard.
-        let result = unsafe {
-            libc::sigaction(
-                libc::SIGTERM,
-                &raw const self.previous_term,
-                std::ptr::null_mut(),
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
+        let mut failure = None;
+        for (signal, previous) in [
+            (libc::SIGHUP, &self.previous_hup),
+            (libc::SIGTERM, &self.previous_term),
+        ] {
+            // SAFETY: each action was returned by sigaction for this signal.
+            if unsafe { libc::sigaction(signal, previous, std::ptr::null_mut()) } != 0 {
+                failure = Some(io::Error::last_os_error());
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         self.installed = false;
         Ok(())
@@ -283,27 +297,31 @@ impl Drop for TuiSignalGuard {
 }
 
 #[cfg(unix)]
-struct BlockedTerminationSignals {
+struct SignalMaskGuard {
     previous: libc::sigset_t,
     active: bool,
 }
 
 #[cfg(unix)]
-impl BlockedTerminationSignals {
+impl SignalMaskGuard {
     fn block() -> io::Result<Self> {
+        Self::change(libc::SIG_BLOCK, &[libc::SIGTERM, libc::SIGHUP])
+    }
+
+    fn change(how: libc::c_int, signals_to_change: &[libc::c_int]) -> io::Result<Self> {
         // SAFETY: both sets are initialized by libc before being passed to
         // pthread_sigmask, and remain live for the duration of the call.
         unsafe {
             let mut signals: libc::sigset_t = std::mem::zeroed();
             if libc::sigemptyset(&raw mut signals) != 0
-                || libc::sigaddset(&raw mut signals, libc::SIGTERM) != 0
-                || libc::sigaddset(&raw mut signals, libc::SIGHUP) != 0
+                || signals_to_change
+                    .iter()
+                    .any(|&signal| libc::sigaddset(&raw mut signals, signal) != 0)
             {
                 return Err(io::Error::last_os_error());
             }
             let mut previous: libc::sigset_t = std::mem::zeroed();
-            let result =
-                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const signals, &raw mut previous);
+            let result = libc::pthread_sigmask(how, &raw const signals, &raw mut previous);
             if result != 0 {
                 return Err(io::Error::from_raw_os_error(result));
             }
@@ -332,7 +350,7 @@ impl BlockedTerminationSignals {
 }
 
 #[cfg(unix)]
-impl Drop for BlockedTerminationSignals {
+impl Drop for SignalMaskGuard {
     fn drop(&mut self) {
         if !self.active {
             return;
@@ -513,7 +531,7 @@ pub(crate) fn spawn_worker<T: Send + 'static>(
 
     #[cfg(unix)]
     {
-        let blocked = BlockedTerminationSignals::block()?;
+        let blocked = SignalMaskGuard::block()?;
         let (start_sender, start_receiver) = mpsc::sync_channel(0);
         let worker = match builder.spawn(move || {
             if start_receiver.recv().is_ok() {
@@ -567,6 +585,10 @@ fn report_abandoned_worker_failure(failure: &WorkerFailure) {
 pub(crate) fn run(config: &Config) -> AppResult<()> {
     #[cfg(unix)]
     let signal_guard = TuiSignalGuard::install()?;
+    // Only the interactive owner needs hangups delivered. Workers and kill
+    // cleanup still block them. Restore the launcher's mask on every return.
+    #[cfg(unix)]
+    let _hangup = SignalMaskGuard::change(libc::SIG_UNBLOCK, &[libc::SIGHUP])?;
 
     let startup = wait_for_initial_app(config.clone());
     let mut app = match startup {
@@ -674,7 +696,7 @@ fn finalize_unix_after_block(
     outcome: AppResult<EventLoopExit>,
     after_block: impl FnOnce(),
 ) -> AppResult<()> {
-    let blocked = BlockedTerminationSignals::block()?;
+    let blocked = SignalMaskGuard::block()?;
     drop(terminal);
     after_block();
 

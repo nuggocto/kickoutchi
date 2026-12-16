@@ -1088,7 +1088,7 @@ fn crowded_single_confirmation_shows_every_warning_in_full_at_minimum_size() {
         "Warning: SIGKILL is immediate; prefer normal termination first.",
         "Warning: protected process; stronger confirmation is required.",
         "Warning: system/service process; verify this is safe to terminate.",
-        "Warning: process metadata is partial; termination may fail with permission denied.",
+        "Warning: ownership or process details are incomplete; permission may be denied.",
         "Protected process: type 1201 or postgres and press Enter.",
         "Input:",
         "Esc cancels.",

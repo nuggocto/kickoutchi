@@ -594,8 +594,7 @@ impl KillWarning {
                 "target is owned by uid {owner_uid}, current effective uid is {current_uid}",
             ),
             Self::PartialMetadata => {
-                "process metadata is partial; termination may fail with permission denied"
-                    .to_owned()
+                "ownership or process details are incomplete; permission may be denied".to_owned()
             }
             Self::HasChildren {
                 child_count,

@@ -140,13 +140,16 @@ fn why_real_binary_preserves_occupied_exit_when_stdout_has_no_reader() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("TCP fixture must bind");
     let occupied_port = listener.local_addr().expect("TCP address is known").port();
     let occupied_port = occupied_port.to_string();
-    let occupied = run_why_with_closed_stdout(&[
-        occupied_port.as_str(),
-        "--tcp",
-        "--address",
-        "127.0.0.1",
-        "--json",
-    ]);
+    let occupied = run_subcommand_with_closed_stdout(
+        "why",
+        &[
+            occupied_port.as_str(),
+            "--tcp",
+            "--address",
+            "127.0.0.1",
+            "--json",
+        ],
+    );
     assert_eq!(occupied.status.code(), Some(3));
     assert_eq!(String::from_utf8_lossy(&occupied.stderr), "");
 }
@@ -154,7 +157,7 @@ fn why_real_binary_preserves_occupied_exit_when_stdout_has_no_reader() {
 #[test]
 fn why_real_binary_applies_full_aggregate_exit_precedence() {
     let _host_observation = lock_host_observation();
-    let (_library_guard, library) = build_bind_fault_library();
+    let (_library_guard, library) = build_fault_library("bind");
     let args = [
         CONTROLLED_BIND_FAULT_PORT,
         "--all-protocols",
@@ -199,7 +202,7 @@ fn why_real_binary_applies_full_aggregate_exit_precedence() {
 #[test]
 fn why_bare_query_emits_the_default_public_matrix() {
     let _host_observation = lock_host_observation();
-    let (_library_guard, library) = build_bind_fault_library();
+    let (_library_guard, library) = build_fault_library("bind");
     let output = why_with_bind_faults(
         &[CONTROLLED_BIND_FAULT_PORT, "--json"],
         &library,
@@ -230,7 +233,7 @@ fn why_bare_query_emits_the_default_public_matrix() {
 #[test]
 fn why_human_and_json_agree_for_unavailable_and_unsupported_probes() {
     let _host_observation = lock_host_observation();
-    let (_library_guard, library) = build_bind_fault_library();
+    let (_library_guard, library) = build_fault_library("bind");
 
     for (mode, expected) in [
         ("unavailable", "address_unavailable"),

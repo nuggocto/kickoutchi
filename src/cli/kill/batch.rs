@@ -121,11 +121,7 @@ pub(super) fn run_batch_kill_with<Handle>(
         return ExitReason::InvalidArguments;
     };
     // Every target shares the command's flags.
-    let mode = if first.force {
-        KillMode::Force
-    } else {
-        KillMode::Terminate
-    };
+    let mode = first.mode();
 
     let planned = match plan(targets, config, snapshot, &mut io) {
         Ok(planned) => planned,
@@ -554,8 +550,8 @@ fn summary_lines(summary: &Summary<'_>) -> Vec<String> {
         let owns_port = settled.survivor_owns_port(pid);
         let hint = settle::sigkill_retry_hint(platform, mode, &[pid], owns_port);
         lines.push(format!(
-            "  still running {} after {delivery}: {}{hint}",
-            settle::settle_window_text(),
+            "  still running {:.1}s into checks after {delivery}: {}{hint}",
+            settled.elapsed.as_secs_f64(),
             label(pid),
         ));
     }

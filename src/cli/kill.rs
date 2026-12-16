@@ -85,11 +85,7 @@ fn run_kill_with<Handle>(
     mut prepare: impl FnMut(u32) -> Result<Handle, TerminationOutcome>,
     mut terminate: impl FnMut(&Handle, &KillTarget, &[String], KillMode) -> TerminationOutcome,
 ) -> ExitReason {
-    let mode = if args.force {
-        KillMode::Force
-    } else {
-        KillMode::Terminate
-    };
+    let mode = args.mode();
     let target = match resolve_kill_target(args, entries, &mut collectors.context) {
         Ok(target) => target,
         Err(error) => {
@@ -335,16 +331,16 @@ where
 {
     match args.selector {
         KillSelector::Pid(pid) => resolve_pid_target(pid, entries, collect_context),
-        KillSelector::Port(port) => resolve_port_target(port, entries, collect_context),
+        KillSelector::Port(port) => resolve_port_target(port, None, entries, collect_context),
         KillSelector::VerifiedPortOwner { port, pid } => {
-            resolve_verified_port_owner_target(port, pid, entries, collect_context)
+            resolve_port_target(port, Some(pid), entries, collect_context)
         }
     }
 }
 
-fn resolve_verified_port_owner_target<CollectContext>(
+fn resolve_port_target<CollectContext>(
     port: u16,
-    expected_pid: u32,
+    expected_pid: Option<u32>,
     entries: &[PortEntryView<'_>],
     mut collect_context: CollectContext,
 ) -> Result<KillTarget, KillTargetError>
@@ -352,7 +348,7 @@ where
     CollectContext: FnMut(u32) -> ProcessContext,
 {
     let (pid, rows) = resolve_single_port_owner(port, entries)?;
-    if pid != expected_pid {
+    if expected_pid.is_some_and(|expected| pid != expected) {
         return Err(KillTargetError::NoMatch);
     }
     if let Some(reason) = process::unsafe_pid_reason(pid) {
@@ -387,23 +383,6 @@ where
     Ok(KillTarget::from_entries(pid, rows, Some(&context)))
 }
 
-fn resolve_port_target<CollectContext>(
-    port: u16,
-    entries: &[PortEntryView<'_>],
-    mut collect_context: CollectContext,
-) -> Result<KillTarget, KillTargetError>
-where
-    CollectContext: FnMut(u32) -> ProcessContext,
-{
-    let (pid, rows) = resolve_single_port_owner(port, entries)?;
-    if let Some(reason) = process::unsafe_pid_reason(pid) {
-        return Err(KillTargetError::UnsafePid(reason));
-    }
-
-    let context = collect_context(pid);
-    Ok(KillTarget::from_entries(pid, rows, Some(&context)))
-}
-
 /// Resolve the single PID that owns `port`. Refuse when there is no matching
 /// socket, the owner PID is hidden, or several distinct owners exist. Kill and
 /// inspect resolution use this function to share the same policy. The kill
@@ -418,26 +397,18 @@ pub(super) fn resolve_single_port_owner<'a>(
         .copied()
         .filter(|entry| entry.local_port == port)
         .collect();
-    if rows.is_empty() {
-        return Err(KillTargetError::NoMatch);
-    }
+    let first = rows.first().ok_or(KillTargetError::NoMatch)?;
+    let pid = first.pid.ok_or(KillTargetError::MissingPid { port })?;
     if rows.iter().any(|entry| entry.pid.is_none()) {
         return Err(KillTargetError::MissingPid { port });
     }
-
-    let mut pids = rows
-        .iter()
-        .filter_map(|entry| entry.pid)
-        .collect::<Vec<_>>();
-    pids.sort_unstable();
-    pids.dedup();
-    let [pid] = pids.as_slice() else {
+    if rows.iter().any(|entry| entry.pid != Some(pid)) {
         return Err(KillTargetError::AmbiguousPort {
             port,
             candidates: candidate_labels(&rows),
         });
-    };
-    Ok((*pid, rows))
+    }
+    Ok((pid, rows))
 }
 
 fn candidate_labels(rows: &[PortEntryView<'_>]) -> Vec<String> {
